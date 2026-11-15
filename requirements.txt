@@ -1,0 +1,16 @@
+# Minimal CPU core dependencies (default Model2Vec backend + CLI + HuggingFace export)
+# For optional backends/tools, install via extras:
+#   pip install -e .[teacher]   # Optional PyTorch + Transformers / SentenceTransformer backend
+#   pip install -e .[distill]   # model2vec[distill] + skeletoken
+#   pip install -e .[web]       # FastAPI + Uvicorn local web review UI
+#   pip install -e .[dev]       # pytest + ruff
+numpy>=1.26.0
+scikit-learn>=1.4.0
+jieba>=0.42.1
+PyYAML>=6.0.1
+httpx>=0.27.0
+rich>=13.7.0
+tqdm>=4.66.0
+model2vec>=0.3.0
+safetensors>=0.4.0
+huggingface-hub>=0.24.0

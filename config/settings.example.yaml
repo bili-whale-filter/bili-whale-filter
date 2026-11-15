@@ -1,0 +1,73 @@
+# 复制本文件为 config/settings.yaml 后进行配置
+
+bilibili:
+  # B 站登录 Cookie，也可通过环境变量 BILI_COOKIE / BILI_SESSDATA / BILI_JCT / BILI_BUVID3 注入
+  cookie: ""      # 完整 Cookie 字符串；填写该项时会忽略下面的分项字段
+  bili_jct: ""    # Cookie 中的 bili_jct 字段（cookie 留空时生效）
+  buvid3: ""      # Cookie 中的 buvid3 字段（cookie 留空时生效）
+  user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+  request_delay_min: 0.5          # 每次 API 请求最小间隔（秒）
+  request_delay_max: 2.5          # 每次 API 请求最大间隔（秒）
+  timeout_seconds: 15.0
+  max_retries: 3
+
+  # 候选视频来源，未在命令行指定 --bvid 时使用
+  popular_pages: 2                # 综合热门拉取页数（每页 20 条）
+  ranking_tids:                   # 爬取的分区排行榜 TID
+    - 188                         # 科技 / 数码
+    - 36                          # 知识 / 科学科普
+    - 202                         # 资讯 / 热点
+    - 160                         # 生活 / 日常
+    - 4                           # 游戏
+
+  # 评论采样配置：先扫描前几页预检，命中锚点评论后再深度爬取，详见 src/crawler/sampler.py 中的 ProbeSampler
+  probe_latest_pages: 3           # 预检按最新排序（mode=2）扫描页数
+  probe_hot_pages: 3              # 预检按热度排序（mode=3）扫描页数
+  min_anchor_hits_to_deep_crawl: 1 # 触发深度爬取所需的最小锚点评论命中数
+  deep_crawl_max_pages: 50        # 深度爬取时的最大评论页数
+  neg_to_pos_sample_ratio: 2.5    # 采样高赞人类评论与 AI 评论的目标比例
+  min_neg_per_infected_video: 6   # 每个命中视频最少采样的高赞人类评论条数
+
+embedding:
+  backend: "m2v"                  # 向量后端："m2v"（默认 CPU 模型）或 "teacher"（需安装 .[teacher]）
+  m2v_model_name_or_path: ""      # Model2Vec 模型的 HuggingFace Repo ID，如 "bili-whale-filter/ritrieve-zh-v1-m2v"
+  m2v_local_dir: ""               # 本地 Model2Vec 模型目录，如 "data/models/ritrieve-zh-v1-m2v"
+
+  # Teacher 模型后端配置，仅 backend 为 "teacher" 时生效，详见 src/embedding/teacher_encoder.py
+  teacher_model_name_or_path: ""  # 本地模型路径或 HuggingFace Repo ID
+  teacher_pooling: "auto"         # 池化方式："auto"、"mean"、"cls"、"last_token"
+  device: "auto"                  # 运行设备："auto"（优先 cuda）、"cuda"、"cpu"
+  dtype: "auto"                   # 计算精度："auto"、"bfloat16"、"float16"、"float32"
+  batch_size: 16
+  max_length: 1024                # Teacher 模型单条文本最大 Token 长度
+  subtitle_chunk_chars: 300       # 字幕切块字符数，用于计算评论与分段字幕的相关度
+  max_subtitle_chunks: 24         # 单个视频最多编码的字幕分块数
+
+  # Teacher 模型指令前缀，留空则直接编码原文（m2v 后端不使用）
+  struct_instruction: ""          # 句式结构视图提示词前缀
+  content_instruction: ""         # 评论语义视图提示词前缀
+
+detector:
+  pool_capacity: 500              # 正/负样本向量池最大容量（FIFO 队列）
+  top_k: 5                        # k-NN 检索近邻数
+  contrastive_alpha: 0.85         # 正负样本对比系数，详见 src/detector/knn_scorer.py 中的 ContrastiveKNNScorer
+  drift_threshold: 0.15           # 话术漂移告警阈值，详见 src/detector/vector_pool.py 中的 check_drift
+
+  # 初始默认权重，evaluate 校准后的参数保存在向量池 meta.json 中，不会修改本文件
+  weights:
+    w_style: 0.55                 # 句式结构对比得分权重
+    w_meta: 0.20                  # 视频标题/简介/标签相关度权重
+    w_sub_global: 0.15            # 视频字幕整体相关度权重（无字幕时按比例分配给其他特征）
+    w_spread: 0.05                # 字幕覆盖率权重（保留字段，当前打分器未使用）
+    w_punct: 0.05                 # 字数与标点规范度权重
+  default_threshold: 0.32         # 未校准时的默认判定阈值（向量池中存在校准阈值时优先使用校准值）
+
+storage:
+  db_path: "data/storage.db"
+  vector_store_dir: "data/vector_store"
+  seeds_file: "data/seeds/bvid_seeds.txt"  # 种子视频 BV 号列表，每行一个，支持 # 注释
+
+huggingface:
+  model_repo: ""                  # 模型仓库 ID，如 "your-org/ritrieve-zh-v1-m2v"
+  dataset_repo: ""                # 数据集仓库 ID，build-userscript 未指定 --hf-repo 时使用

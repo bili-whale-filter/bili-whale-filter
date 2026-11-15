@@ -1,0 +1,81 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bili-whale-filter"
+version = "0.2.0"
+description = "Anchor-Driven Dual-View Dynamic Embedding Classification for Bilibili AI Comments"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "scikit-learn>=1.4.0",
+    "jieba>=0.42.1",
+    "PyYAML>=6.0.1",
+    "httpx>=0.27.0",
+    "rich>=13.7.0",
+    "tqdm>=4.66.0",
+    "model2vec>=0.3.0",
+    "safetensors>=0.4.0",
+    "huggingface-hub>=0.24.0",
+]
+
+[project.optional-dependencies]
+teacher = [
+    "torch>=2.1.0",
+    "transformers>=4.44.0",
+    "sentence-transformers>=3.0.0",
+]
+distill = [
+    "model2vec[distill]>=0.3.0",
+    "skeletoken>=0.1.0",
+    "torch>=2.1.0",
+    "sentence-transformers>=3.0.0",
+]
+web = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.29.0",
+    "pydantic>=2.6.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.4.0",
+]
+all = [
+    "bili-whale-filter[teacher,distill,web,dev]",
+]
+
+[project.urls]
+Homepage = "https://github.com/bili-whale-filter/bili-whale-filter"
+Repository = "https://github.com/bili-whale-filter/bili-whale-filter"
+Issues = "https://github.com/bili-whale-filter/bili-whale-filter/issues"
+
+[project.scripts]
+bili-whale-filter = "src.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "local_release: Optional tests that validate full local release artifacts or real datasets (not run in CI)",
+]
+filterwarnings = [
+    "ignore:pkg_resources is deprecated as an API:UserWarning",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+extend-exclude = ["scripts/archive", "dist", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ISC", "PIE"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*.py" = ["E402"]
