@@ -22,8 +22,6 @@ HF_token.env
 # Local databases, vector stores, model weights & generated reports
 data/storage.db
 data/storage.db-*
-data/demo_storage.db
-data/demo_storage.db-*
 data/vector_store/
 data/vector_store_*/
 data/models/
