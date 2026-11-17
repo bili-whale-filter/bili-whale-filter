@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint and check JS syntax
+        run: |
+          ruff check src scripts tests
+          node --check userscript/bili-whale-filter.user.js
+
+      - name: Prepare settings.yaml for tests
+        run: cp config/settings.example.yaml config/settings.yaml
+
+      - name: Run unit and Node parity tests
+        run: |
+          pytest -m "not local_release"

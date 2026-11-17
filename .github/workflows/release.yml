@@ -1,0 +1,42 @@
+name: Release Userscript
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install and verify tests before release
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          node --check userscript/bili-whale-filter.user.js
+          cp config/settings.example.yaml config/settings.yaml
+          pytest -m "not local_release"
+
+      - name: Create GitHub Release with Userscript asset
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            userscript/bili-whale-filter.user.js
+            config/anchor_rules.json
