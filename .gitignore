@@ -34,6 +34,9 @@ data/userscript_feedback.*
 # Archive & scratch experiment scripts (may contain local workspace paths or experimental dumps)
 scripts/archive/
 
+# Local docs
+docs/
+
 # Editor & OS files
 .vscode/
 .idea/

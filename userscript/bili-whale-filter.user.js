@@ -3466,7 +3466,7 @@
           .bwf-input { flex: 1; min-width: 140px; padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; }
           label.bwf-opt { display: block; margin: 3px 0; cursor: pointer; }
         </style>
-        <button class="bwf-fab" id="bwf-toggle" title="点击打开面板，可上下拖拽调整高度">AI净网</button>
+        <button class="bwf-fab" id="bwf-toggle" title="点击打开面板，可上下拖拽调整高度">过滤设置</button>
         <div class="bwf-drawer">
           <div class="bwf-title">
             <span>Bilibili Whale Filter</span>
