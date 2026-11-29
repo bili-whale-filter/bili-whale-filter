@@ -27,15 +27,27 @@ _VALID_POOLING = {"auto", "mean", "cls", "last_token"}
 _VALID_LOADERS = {"auto", "transformers", "sentence_transformers"}
 _DECODER_MODEL_TYPES = {
     "qwen2",
+    "qwen2_moe",
     "qwen3",
+    "qwen3_moe",
     "llama",
     "mistral",
+    "mistral3",
     "gemma",
     "gemma2",
+    "gemma3",
     "phi",
     "phi3",
+    "phi4",
     "starcoder",
     "internlm2",
+    "deepseek_v2",
+    "deepseek_v3",
+    "yi",
+    "baichuan",
+    "glm",
+    "olmo",
+    "olmo2",
 }
 
 
@@ -145,8 +157,7 @@ class TeacherDualViewEncoder(BaseDualViewEncoder):
         self._tokenizer: Any = None
         self._st_model: Any = None
 
-        super().__init__(emb_cfg, cache_dir=cache_dir)
-        self.model_name = model_name
+        super().__init__(emb_cfg, cache_dir=cache_dir, model_name=model_name)
         self.struct_instruction = str(
             emb_cfg.get("teacher_struct_instruction", emb_cfg.get("struct_instruction", ""))
         )
@@ -225,12 +236,22 @@ class TeacherDualViewEncoder(BaseDualViewEncoder):
         cfg = getattr(self._model, "config", None)
         if cfg is not None:
             is_decoder = bool(getattr(cfg, "is_decoder", False))
+            is_enc_dec = bool(getattr(cfg, "is_encoder_decoder", False))
             model_type = str(getattr(cfg, "model_type", "")).lower()
             archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
+            has_causal_arch = any(
+                a.endswith(("CausalLM", "LMHeadModel", "ForGeneration")) for a in archs
+            )
+            tok_left_pad = bool(
+                self._tokenizer is not None
+                and getattr(self._tokenizer, "padding_side", "") == "left"
+                and not is_enc_dec
+            )
             if (
                 is_decoder
                 or model_type in _DECODER_MODEL_TYPES
-                or any(a.endswith("CausalLM") for a in archs)
+                or has_causal_arch
+                or tok_left_pad
             ):
                 return "last_token"
         return "mean"

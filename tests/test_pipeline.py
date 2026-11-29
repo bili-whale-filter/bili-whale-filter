@@ -856,6 +856,93 @@ def test_load_settings_requires_config_file_without_example_fallback(
     assert "settings.example.yaml" in captured.out
 
 
+def test_empty_string_config_fallback_and_configurable_rules(tmp_path: Path) -> None:
+    """Verify M-01 empty-string fallbacks, W-01 externalized rules, and M-02 distillation inspection."""
+    from scripts.distill_model import inspect_sentence_transformer_pipeline
+    from src.embedding.m2v_encoder import Model2VecDualViewEncoder
+    from src.preprocessing.cleaner import compute_ai_rhetoric_score
+
+    # 1. Empty strings from settings.example.yaml must cleanly fall back to defaults
+    enc = Model2VecDualViewEncoder(
+        {"m2v_local_dir": "", "m2v_model_name_or_path": ""},
+        cache_dir=tmp_path,
+    )
+    assert enc.local_dir_cfg == Model2VecDualViewEncoder.DEFAULT_LOCAL_DIR
+    assert enc.repo_id == Model2VecDualViewEncoder.DEFAULT_REPO_ID
+    assert enc.model_name == Model2VecDualViewEncoder.DEFAULT_REPO_ID
+
+    # Custom local model dir must get an isolated model_name fingerprint
+    custom_dir = tmp_path / "custom_m2v"
+    custom_dir.mkdir()
+    (custom_dir / "model.safetensors").write_bytes(b"stub")
+    (custom_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    enc_custom = Model2VecDualViewEncoder(
+        {"m2v_local_dir": str(custom_dir), "m2v_model_name_or_path": ""},
+        cache_dir=tmp_path,
+    )
+    assert str(custom_dir) in enc_custom.model_name
+
+    # 2. Custom anchor_rules.json overrides persona cleaning, rhetoric scoring, and summon fallback
+    custom_rules = {
+        "anchor_positive_rules": {
+            "nickname_regex": [],
+            "explicit_self_expose_regex": [],
+            "human_summon_exclude_regex": [],
+            "human_summon_fallback": {
+                "mentioned_name_keywords": ["机甲"],
+                "self_expose_exclude_regex": "(本机甲)",
+            },
+        },
+        "anti_shortcut_cleaning": {
+            "persona_paren_regex": r"\[自定义人设\]",
+            "leading_salutation_regex": r"^队长[，,：:\s]+",
+            "trailing_particle_regex": r"哔哔\s*$",
+        },
+        "rhetoric_scoring": {
+            "ai_rhetoric_regex": r"(自定义修辞词)",
+            "ai_tropes_regex": r"(自定义人设梗)",
+        },
+    }
+    custom_cleaner = TextCleaner(custom_rules)
+    assert custom_cleaner.clean("[自定义人设]队长，今天天气不错哔哔") == "今天天气不错"
+    assert compute_ai_rhetoric_score("这句包含自定义修辞词和自定义人设梗", rules_cfg=custom_rules) == 0.7
+    custom_judge = AnchorJudge(custom_rules)
+    assert custom_judge.is_human_summon_command("路人", "@机甲助手 看看这段") is True
+    assert custom_judge.is_human_summon_command("路人", "@普通朋友 看看这段") is False
+
+    # 3. Distillation pipeline inspector supports both plain encoders (0 Dense) and Dense-projected models
+    class _FakeTransformer:
+        def __init__(self) -> None:
+            self.auto_model = object()
+
+    class _FakePooling:
+        def __init__(self, *, mean: bool = True, cls: bool = False, last: bool = False) -> None:
+            self.pooling_mode_mean_tokens = mean
+            self.pooling_mode_cls_token = cls
+            self.pooling_mode_lasttoken = last
+
+    class _FakeDense:
+        def __init__(self) -> None:
+            self.linear = object()
+
+    plain_tr = _FakeTransformer()
+    auto_m, proj_mods, pool_mode = inspect_sentence_transformer_pipeline(
+        [plain_tr, _FakePooling(mean=False, cls=True)]
+    )
+    assert auto_m is plain_tr.auto_model
+    assert proj_mods == []
+    assert pool_mode == "cls"
+
+    dense_tr = _FakeTransformer()
+    dense_mod = _FakeDense()
+    auto_m2, proj_mods2, pool_mode2 = inspect_sentence_transformer_pipeline(
+        [dense_tr, _FakePooling(mean=True), dense_mod]
+    )
+    assert auto_m2 is dense_tr.auto_model
+    assert proj_mods2 == [dense_mod]
+    assert pool_mode2 == "mean"
+
+
 
 
 

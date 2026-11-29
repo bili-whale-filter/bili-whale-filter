@@ -1,4 +1,4 @@
-"""Distill `richinfoai/ritrieve_zh_v1` into a compact 256d F16 Model2Vec StaticModel."""
+"""Distill a SentenceTransformer into a compact F16 Model2Vec StaticModel."""
 
 from __future__ import annotations
 
@@ -6,6 +6,9 @@ import argparse
 import os
 import time
 from pathlib import Path
+from typing import Any
+
+import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -37,9 +40,72 @@ def resolve_device(requested: str) -> str:
     return requested
 
 
+def inspect_sentence_transformer_pipeline(st_model: Any) -> tuple[Any, list[Any], str]:
+    """Inspect a SentenceTransformer pipeline and return `(auto_model, projection_modules, detected_pooling)`.
+
+    Works for both plain encoder models (no Dense projection) and models with one or more
+    trailing projection layers such as `richinfoai/ritrieve_zh_v1` (`2_Dense`).
+    """
+    modules = list(st_model) if hasattr(st_model, "__iter__") else []
+    auto_model: Any = None
+    projection_modules: list[Any] = []
+    detected_pooling = "mean"
+
+    for mod in modules:
+        if auto_model is None and hasattr(mod, "auto_model"):
+            auto_model = mod.auto_model
+            continue
+
+        if hasattr(mod, "pooling_mode_mean_tokens") or hasattr(mod, "pooling_mode_cls_token"):
+            if getattr(mod, "pooling_mode_lasttoken", False):
+                detected_pooling = "last_token"
+            elif getattr(mod, "pooling_mode_cls_token", False) and not getattr(
+                mod, "pooling_mode_mean_tokens", False
+            ):
+                detected_pooling = "cls"
+            else:
+                detected_pooling = "mean"
+            continue
+
+        if hasattr(mod, "linear"):
+            projection_modules.append(mod)
+
+    if auto_model is None:
+        raise ValueError(
+            "Unable to locate an `auto_model` transformer module inside SentenceTransformer pipeline."
+        )
+    return auto_model, projection_modules, detected_pooling
+
+
+def apply_projection_modules(
+    embeddings: np.ndarray,
+    projection_modules: list[Any],
+) -> tuple[np.ndarray, list[tuple[int, int]]]:
+    """Apply optional SentenceTransformer Dense projection modules sequentially on CPU float32."""
+    arr = np.asarray(embeddings, dtype=np.float32)
+    if not projection_modules:
+        return arr, []
+
+    import torch
+
+    transitions: list[tuple[int, int]] = []
+    tensor = torch.from_numpy(arr)
+    with torch.no_grad():
+        for mod in projection_modules:
+            in_dim = int(tensor.shape[-1])
+            linear = mod.linear.cpu().float()
+            out = linear(tensor)
+            act = getattr(mod, "activation_function", None)
+            if act is not None:
+                out = act(out)
+            tensor = out
+            transitions.append((in_dim, int(tensor.shape[-1])))
+    return tensor.numpy(), transitions
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Distill a SentenceTransformer into a 256d F16 Model2Vec StaticModel."
+        description="Distill a SentenceTransformer into a compact F16 Model2Vec StaticModel."
     )
     parser.add_argument(
         "--model-id",
@@ -50,6 +116,29 @@ def parse_args() -> argparse.Namespace:
         "--output-dir",
         default="data/models/ritrieve-zh-v1-m2v",
         help="Output directory for distilled StaticModel (default: data/models/ritrieve-zh-v1-m2v)",
+    )
+    parser.add_argument(
+        "--pca-dim",
+        type=int,
+        default=256,
+        help="Target PCA dimension (0 disables PCA; default: 256)",
+    )
+    parser.add_argument(
+        "--sif-coefficient",
+        type=float,
+        default=1e-4,
+        help="SIF token weighting coefficient (default: 1e-4)",
+    )
+    parser.add_argument(
+        "--pooling",
+        choices=["auto", "mean", "cls", "last_token"],
+        default="auto",
+        help="Token pooling strategy (default: auto-detect from SentenceTransformer)",
+    )
+    parser.add_argument(
+        "--language",
+        default="zh",
+        help="Comma-separated language codes for StaticModel metadata (default: zh)",
     )
     parser.add_argument(
         "--device",
@@ -70,7 +159,6 @@ def main() -> None:
     _load_hf_token()
 
     try:
-        import torch
         from model2vec import StaticModel
         from model2vec.distill.distillation import (
             DType,
@@ -99,11 +187,13 @@ def main() -> None:
     resolved_dev = resolve_device(args.device)
     print(f"Loading SentenceTransformer: {args.model_id} (device={resolved_dev})")
     st_model = SentenceTransformer(args.model_id, device=resolved_dev)
-    auto_model = st_model[0].auto_model
+    auto_model, projection_modules, detected_pooling = inspect_sentence_transformer_pipeline(st_model)
     tokenizer = st_model.tokenizer
-    dense_layer = st_model[2].linear
+    pooling = detected_pooling if args.pooling == "auto" else args.pooling
 
-    sif_coefficient, token_remove_regex = _validate_parameters(1e-4, r"\[unused\d+\]")
+    sif_coefficient, token_remove_regex = _validate_parameters(
+        args.sif_coefficient, r"\[unused\d+\]"
+    )
     device = select_optimal_device(resolved_dev)
 
     original_tokenizer_model = TokenizerModel.from_transformers_tokenizer(tokenizer)
@@ -121,51 +211,63 @@ def main() -> None:
     token_ids = turn_tokens_into_ids(all_tokens, original_tokenizer_model)
     auto_model = reshape_embeddings(auto_model, original_tokenizer_model)
 
-    print("Encoding tokens through BertModel...")
-    embeddings_1024 = create_embeddings(
+    print(f"Encoding tokens through {type(auto_model).__name__} (pooling={pooling})...")
+    base_embeddings = create_embeddings(
         tokenized=token_ids,
         model=auto_model,
         device=device,
         pad_token_id=original_tokenizer_model.pad_token_id or 0,
-        pooling="mean",
+        pooling=pooling,
     )
 
-    print("Applying 2_Dense linear projection (1024 -> 1792)...")
-    with torch.no_grad():
-        dense_cpu = dense_layer.cpu().float()
-        embeddings_1792 = dense_cpu(torch.from_numpy(embeddings_1024).float()).numpy()
+    projected_embeddings, transitions = apply_projection_modules(
+        base_embeddings, projection_modules
+    )
+    for idx, (in_d, out_d) in enumerate(transitions, start=1):
+        print(f"Applied projection layer #{idx} ({in_d} -> {out_d})")
 
-    print("Applying PCA (1792 -> 256) and SIF weighting...")
-    weights = compute_weights(len(embeddings_1792), sif_coefficient=sif_coefficient)
-    embeddings_256 = apply_pca(embeddings_1792, 256)
-    embeddings_256 = embeddings_256 * weights[:, None]
-    embeddings_256 = quantize_embeddings(embeddings_256, DType.Float16)
+    proj_dim = int(projected_embeddings.shape[1])
+    weights = compute_weights(len(projected_embeddings), sif_coefficient=sif_coefficient)
+    if args.pca_dim and args.pca_dim > 0 and args.pca_dim < proj_dim:
+        print(f"Applying PCA ({proj_dim} -> {args.pca_dim}) and SIF weighting...")
+        final_embeddings = apply_pca(projected_embeddings, args.pca_dim)
+        applied_pca: int | None = int(args.pca_dim)
+    else:
+        print(f"Skipping PCA (dim={proj_dim}) and applying SIF weighting...")
+        final_embeddings = projected_embeddings
+        applied_pca = None
+
+    final_embeddings = final_embeddings * weights[:, None]
+    final_embeddings = quantize_embeddings(final_embeddings, DType.Float16)
+    out_dim = int(final_embeddings.shape[1])
+    languages = [lang.strip() for lang in str(args.language).split(",") if lang.strip()] or ["zh"]
 
     config = {
         "model_type": "model2vec",
         "architectures": ["StaticModel"],
         "tokenizer_name": args.model_id,
-        "apply_pca": 256,
+        "apply_pca": applied_pca,
         "sif_coefficient": sif_coefficient,
-        "hidden_dim": 256,
+        "hidden_dim": out_dim,
         "seq_length": 1000000,
         "normalize": True,
-        "pooling": "mean",
+        "pooling": pooling,
     }
 
     static_model = StaticModel(
-        vectors=embeddings_256,
+        vectors=final_embeddings,
         weights=None,
         token_mapping=None,
         tokenizer=tokenizer_model.to_tokenizer(),
         config=config,
         base_model_name=args.model_id,
-        language=["zh"],
+        language=languages,
         normalize=True,
     )
     static_model.save_pretrained(str(out_dir))
     print(
-        f"Successfully distilled and saved ritrieve-zh-v1 M2V to {out_dir} in {time.time() - t0:.2f}s"
+        f"Successfully distilled and saved {args.model_id} M2V ({out_dim}d F16) "
+        f"to {out_dir} in {time.time() - t0:.2f}s"
     )
 
     loaded = StaticModel.from_pretrained(str(out_dir))

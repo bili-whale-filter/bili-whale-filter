@@ -72,16 +72,25 @@ def split_subtitle_chunks(
 
 
 def build_video_meta_text(video: VideoRecord) -> str:
-    """Assemble shared video title, description, tags, and uploader name for encoding."""
-    parts = [f"标题：{video.title}"]
+    """Assemble shared video title, tags, and description (plus optional uploader when present)."""
+    parts: list[str] = []
+    if video.title:
+        parts.append(f"标题：{video.title}")
     if video.tags:
-        parts.append(f"标签：{video.tags}")
-    if video.desc:
-        parts.append(f"简介：{video.desc[:500]}")
+        tags_str = (
+            "、".join(str(t) for t in video.tags[:12] if t)
+            if isinstance(video.tags, list)
+            else str(video.tags).strip()
+        )
+        if tags_str:
+            parts.append(f"标签：{tags_str}")
+    desc = (video.desc or "").strip()
+    if desc and desc != "-":
+        parts.append(f"简介：{desc[:500]}")
     uploader = getattr(video, "uploader", "")
     if uploader:
         parts.append(f"UP主：{uploader}")
-    return "\n".join(parts)
+    return "\n".join(parts) or str(video.bvid or "")
 
 
 class BaseDualViewEncoder:
@@ -93,6 +102,7 @@ class BaseDualViewEncoder:
         self,
         emb_cfg: dict[str, Any],
         cache_dir: Path | str | None = None,
+        model_name: str = "",
     ) -> None:
         self.cfg = emb_cfg
         self.chunk_chars = int(emb_cfg.get("subtitle_chunk_chars", 300))
@@ -101,7 +111,7 @@ class BaseDualViewEncoder:
         self.content_instruction: str = str(emb_cfg.get("content_instruction", ""))
         self.model_load_time_sec: float = 0.0
         self._model: Any = None
-        self.model_name: str = ""
+        self.model_name: str = str(model_name or "")
 
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._video_cache: dict[str, VideoContextVectors] = {}

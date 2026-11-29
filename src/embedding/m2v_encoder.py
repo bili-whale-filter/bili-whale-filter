@@ -20,24 +20,33 @@ class Model2VecDualViewEncoder(BaseDualViewEncoder):
 
     _cache_filename = "video_context_cache_m2v.npz"
 
+    DEFAULT_LOCAL_DIR = "data/models/ritrieve-zh-v1-m2v"
+    DEFAULT_REPO_ID = "bili-whale-filter/ritrieve-zh-v1-m2v"
+
     def __init__(
         self,
         emb_cfg: dict[str, Any],
         cache_dir: Path | str | None = None,
     ) -> None:
-        self.local_dir_cfg = str(
-            emb_cfg.get("m2v_local_dir", "data/models/ritrieve-zh-v1-m2v")
-        )
-        self.repo_id = str(
-            emb_cfg.get("m2v_model_name_or_path", "bili-whale-filter/ritrieve-zh-v1-m2v")
-        )
+        local_dir_raw = str(emb_cfg.get("m2v_local_dir") or "").strip()
+        repo_id_raw = str(emb_cfg.get("m2v_model_name_or_path") or "").strip()
+        self.local_dir_cfg = local_dir_raw or self.DEFAULT_LOCAL_DIR
+        self.repo_id = repo_id_raw or self.DEFAULT_REPO_ID
         self._dim_hint = int(emb_cfg.get("m2v_dim", 256))
-        self.batch_size = int(emb_cfg.get("m2v_batch_size", max(64, int(emb_cfg.get("batch_size", 128)))))
+        self.batch_size = int(
+            emb_cfg.get("m2v_batch_size", max(64, int(emb_cfg.get("batch_size", 128))))
+        )
         self._emb_f32: np.ndarray | None = None
 
-        # Set model_name before super().__init__ loads cache
-        super().__init__(emb_cfg, cache_dir=cache_dir)
-        self.model_name = self.repo_id
+        source, is_local = self._resolve_model_source()
+        is_custom_local = bool(
+            is_local
+            and local_dir_raw
+            and resolve_project_path(local_dir_raw) != resolve_project_path(self.DEFAULT_LOCAL_DIR)
+        )
+        resolved_model_name = str(Path(source)) if is_custom_local else self.repo_id
+
+        super().__init__(emb_cfg, cache_dir=cache_dir, model_name=resolved_model_name)
         # Static Model2Vec is symmetric without instruction prompts
         self.struct_instruction = ""
         self.content_instruction = ""
