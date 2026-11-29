@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili Whale Filter - B站评论区 AI 评论过滤器
 // @namespace    https://github.com/bili-whale-filter
-// @version      2.0.0
-// @description  纯浏览器运行：自动拉取并缓存规则、jieba-wasm、Model2Vec 权重与特征库，支持规则秒级识别与向量判别
+// @version      0.2.0
+// @description  自动拉取并缓存规则、jieba-wasm、Model2Vec 词向量与轻量化分类模型，结合规则匹配、单条文本初筛与同页相似评论聚合复判识别并折叠 AI 总结评论
 // @author       bili-whale-filter
 // @homepageURL  https://github.com/bili-whale-filter/bili-whale-filter
 // @supportURL   https://github.com/bili-whale-filter/bili-whale-filter/issues
@@ -18,6 +18,13 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        unsafeWindow
+// @connect      hf-mirror.com
+// @connect      huggingface.co
+// @connect      cdn.jsdelivr.net
+// @connect      raw.githubusercontent.com
+// @connect      unpkg.com
+// @connect      127.0.0.1
+// @connect      localhost
 // @connect      *
 // @run-at       document-start
 // ==/UserScript==
@@ -31,8 +38,11 @@
 })(function () {
   "use strict";
 
-  const DEFAULT_LOCAL_POOL_CAPACITY = 200;
   const BG_CHECK_INTERVAL_MS = 12 * 3600 * 1000;
+  const PASS2_DEBOUNCE_MS = 100;
+  const DEFAULT_EDGE_TIER = "standard";
+  const DEFAULT_DATASET_VERSION = "v0.2.0";
+  const DEFAULT_EDGE_THRESHOLDS = { tau_low: 0.35, tau_opt: 0.75, tau_strict: 0.90 };
   const DEFAULT_BASE_MODEL_REPO = "bili-whale-filter/ritrieve-zh-v1-m2v";
   const DEFAULT_DATASET_REPO = "bili-whale-filter/bili-whale-filter-data";
   const DEFAULT_HF_MIRRORS = [
@@ -69,8 +79,12 @@
         "^[（(\\[【]\\s*(我是[^）)\\]】]{0,12}(鱼|鲸)|本鱼|本鲸|摸鱼日记)",
       ],
       human_summon_exclude_regex: [
-        "^\\s*@[\\w\\u4e00-\\u9fa5_\\-]+\\s*[,，:：]?\\s*(总结|学习|看看|看一[下看]|来看看|优化|评价|锐评|分析|解释|回答|你也|宝，|你觉得|来看看这个|过来学习)",
+        "^\\s*(?:回复\\s*)?[@＠]\\s*[\\w\\u4e00-\\u9fa5_\\-]+\\s*[,，:：]?\\s*(总结|学习|看看|看一[下看]|来看看|优化|评价|锐评|分析|解释|回答|你也|宝，|你觉得|来看看这个|过来学习)",
       ],
+      human_summon_fallback: {
+        mentioned_name_keywords: ["鱼", "鲸"],
+        self_expose_exclude_regex: "(本鱼|本鲸|我是大肥鱼)",
+      },
       min_clean_chars: 10,
       max_clean_chars: 400,
     },
@@ -83,6 +97,11 @@
       exclude_content_regex: "(本鱼|本鲸|大肥鱼|鲸鱼娘|省流课代表|全文总结如下)",
     },
     anti_shortcut_cleaning: {
+      persona_paren_regex:
+        "[（(\\[【]\\s*(?:我是[^）)\\]】]{0,12}(?:鱼|鲸)[^）)\\]】]*|主人设了上限[^）)\\]】]*|本[鱼鲸][^）)\\]】]*)\\s*[）)\\]】]",
+      leading_salutation_regex:
+        "^(?:爸爸|主人|报告主人|带鱼报到|肥鱼报到|小鲸鱼报到)[，,。！!：:\\s]+",
+      trailing_particle_regex: "(?:啦嗷|嗷~|喵~|喵呜)\\s*$",
       persona_pronouns_to_replace: {
         replace_with_wo: ["本大肥鱼", "本小鲸鱼", "本鲸鱼娘", "本肥鱼", "本鱼", "本鲸", "小鱼我", "小鲸我"],
         remove_phrases: [
@@ -109,12 +128,23 @@
         "结局", "世界",
       ],
     },
+    rhetoric_scoring: {
+      ai_rhetoric_regex:
+        "(最扎|最损|最狠|最妙|最心疼|最抓人|(?:这句|那句|这段|那段)(?:[“「]|.{0,4}(?:最|太|绝|狠|损|妙|扎|讽刺|点睛))|弹幕说|弹幕刷|热评问|把.{1,14}写成|不得不说|层层递进|干货满满|先抑后扬|耐人寻味)",
+      ai_tropes_regex:
+        "(白饭|大白饭|作为一条鱼|本鱼|本鲸|本野生碳猫|本猫|小鱼干|猫罐头|主人|额度|上下文|单线程|小肥鱼|大肥鱼|摸鱼新姿势|住在电脑里)",
+      self_exposure_persona_regex:
+        "(本鱼|本鲸|本野生碳猫|本猫|我是[^，。！!？?]{0,8}[鱼鲸]|作为一条[鱼鲸]|本大肥鱼|本小鲸鱼)",
+      video_title_topic_regex: "(大肥鱼|小肥鱼|鲸鱼娘|肥鱼|大模型|模型|AI)",
+      third_person_plot_words_regex: "(大肥鱼|小肥鱼|肥鱼|大白饭|白饭)",
+    },
   };
 
   // ============================================================================
   // 1. Text Cleaning, Spam Detection & Heuristic Features (1:1 Python Parity)
   // ============================================================================
-  const RE_MENTION = /(?:^|\s)(?:回复\s*)?[@＠][\w\u4e00-\u9fa5_\-]+[\s\u00a0,，:：]*/g;
+  const RE_MENTION =
+    /([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})|^\s*(?:回复\s*)?[@＠]+\s+(?=[\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]*[\p{L}\p{N}_])[\p{L}\p{N}_\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]+[\s\u00a0,，:：]*|(?:(?:^|(?<=\s))回复\s*)?[@＠]+(?=[\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]*[\p{L}\p{N}_])[\p{L}\p{N}_\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]+[\s\u00a0,，:：]*/gu;
   const RE_EMOJI = /\[(?!(?:N)\])[^\[\]\n]{1,36}\]/g;
   const RE_URL = /https?:\/\/\S+|www\.\S+|BV[0-9A-Za-z]{10}|av\d+/gi;
   const RE_TIMESTAMP = /(?<![\d:：])\d{1,2}[:：][0-5]\d(?:[:：][0-5]\d)?(?![\d:：])/g;
@@ -133,10 +163,58 @@
   const RE_EFFECTIVE_CHAR = /[\u4e00-\u9fa5A-Za-z0-9]/g;
   const RE_CONSECUTIVE_MASKS = /(?:\[N\]\s*){2,}/g;
 
+  // Edge v1 [NUM] normalization, PUA sentinels & co-page cluster char set (1:1 Python Parity)
+  const CHAR_SENTINEL_N = "\uE000";
+  const CHAR_SENTINEL_E = "\uE001";
+  const CHAR_SENTINEL_NUM = "\uE002";
+  const RE_ASCII_NUM = /\d+(?:[.,:/-]\d+)*(?:[万亿千百十余多%％]+)?/g;
+  const RE_ZH_NUM_QUANT =
+    /(?<![第每其这那某一千万])(?:[二两三四五六七八九十百千万亿几]+[余多来]?\s*(?:个半?|条|段|位|次|批|轮|种|家|名|句|篇|部|集|章|年|岁|个月|月|天|周|星期|礼拜|小时|分钟|秒钟?|倍|成|层|帧|步|波|回|场|款|套|件|张|份)|一[余多来]?\s*(?:个月|年|天|周|星期|礼拜|小时|分钟|秒钟?|倍|半))/g;
+  const RE_MULTI_WS = /\s+/g;
+  const RE_CLUSTER_CHAR = /[A-Za-z0-9_\u4e00-\u9fff]/g;
+
   const RE_AI_RHETORIC_PATTERNS =
     /(最扎|最损|最狠|最妙|最心疼|最抓人|(?:这句|那句|这段|那段)(?:[“「]|.{0,4}(?:最|太|绝|狠|损|妙|扎|讽刺|点睛))|弹幕说|弹幕刷|热评问|把.{1,14}写成|不得不说|层层递进|干货满满|先抑后扬|耐人寻味)/;
   const RE_AI_TROPES =
     /(白饭|大白饭|作为一条鱼|本鱼|本鲸|本野生碳猫|本猫|小鱼干|猫罐头|主人|额度|上下文|单线程|小肥鱼|大肥鱼|摸鱼新姿势|住在电脑里)/;
+  const RE_SELF_EXPOSURE_PERSONA =
+    /(本鱼|本鲸|本野生碳猫|本猫|我是[^，。！!？?]{0,8}[鱼鲸]|作为一条[鱼鲸]|本大肥鱼|本小鲸鱼)/;
+  const RE_VIDEO_TITLE_TOPIC = /(大肥鱼|小肥鱼|鲸鱼娘|肥鱼|大模型|模型|AI)/i;
+  const RE_THIRD_PERSON_PLOT_WORDS = /(大肥鱼|小肥鱼|肥鱼|大白饭|白饭)/g;
+
+  function safeCompileRegex(pattern, fallback, flags = "") {
+    if (!pattern || typeof pattern !== "string") return fallback;
+    try {
+      return new RegExp(pattern, flags);
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function compileRhetoricRules(rulesCfg = null) {
+    const rcfg = (rulesCfg && rulesCfg.rhetoric_scoring) || {};
+    return {
+      aiRhetoricRe: safeCompileRegex(rcfg.ai_rhetoric_regex, RE_AI_RHETORIC_PATTERNS, ""),
+      aiTropesRe: safeCompileRegex(rcfg.ai_tropes_regex, RE_AI_TROPES, ""),
+      selfExposureRe: safeCompileRegex(
+        rcfg.self_exposure_persona_regex,
+        RE_SELF_EXPOSURE_PERSONA,
+        ""
+      ),
+      videoTitleTopicRe: safeCompileRegex(
+        rcfg.video_title_topic_regex,
+        RE_VIDEO_TITLE_TOPIC,
+        "i"
+      ),
+      thirdPersonPlotRe: safeCompileRegex(
+        rcfg.third_person_plot_words_regex,
+        RE_THIRD_PERSON_PLOT_WORDS,
+        "g"
+      ),
+    };
+  }
+
+  const DEFAULT_RHETORIC_RULES = compileRhetoricRules(EMBEDDED_ANCHOR_RULES);
 
   const DEFAULT_REPLACE_WITH_WO = [
     "本大肥鱼",
@@ -205,6 +283,11 @@
     "世界",
   ];
 
+  function stripMentions(text) {
+    if (!text) return "";
+    return String(text).replace(RE_MENTION, (_, email) => email || "");
+  }
+
   function decodeHtmlEntities(str) {
     if (!str || str.indexOf("&") === -1) return str || "";
     return str
@@ -236,11 +319,43 @@
     return m ? m.length : 0;
   }
 
+  function applyNumMask(maskedText) {
+    if (!maskedText) return "";
+    return String(maskedText)
+      .replace(RE_ASCII_NUM, "[NUM]")
+      .replace(RE_ZH_NUM_QUANT, "[NUM]");
+  }
+
+  function preprocessCharAtomNum(maskedText, useNum = true) {
+    let s = useNum ? applyNumMask(maskedText) : String(maskedText || "");
+    s = s
+      .split("[NUM]")
+      .join(CHAR_SENTINEL_NUM)
+      .split("[N]")
+      .join(CHAR_SENTINEL_N)
+      .split("[E]")
+      .join(CHAR_SENTINEL_E);
+    return s.replace(RE_MULTI_WS, " ").trim();
+  }
+
+  function computeClusterEffLen(cleanText) {
+    return countEffectiveChars(collapseInlineRepeats(cleanText || ""));
+  }
+
+  function extractClusterCharSet(cleanText) {
+    const collapsed = collapseInlineRepeats(cleanText || "").toLowerCase();
+    const matches = collapsed.match(RE_CLUSTER_CHAR);
+    return new Set(matches || []);
+  }
+
+  function sigmoidClipped(x) {
+    const clamped = Math.max(-30, Math.min(30, Number(x) || 0));
+    return 1.0 / (1.0 + Math.exp(-clamped));
+  }
+
   function isRepetitiveSpam(rawText, cleanText = null) {
     if (!rawText) return true;
-    let stripped = String(rawText)
-      .replace(RE_MENTION, "")
-      .replace(RE_URL, "")
+    let stripped = stripMentions(String(rawText).replace(RE_URL, ""))
       .replace(RE_EMOJI, "")
       .replace(RE_UNICODE_SYMBOLS, "")
       .replace(RE_WHITESPACE, " ")
@@ -300,30 +415,34 @@
     return Number((0.45 * lenScore + 0.4 * punctScore + 0.15 * endingBonus).toFixed(4));
   }
 
-  function hasSelfExposurePersona(rawText) {
-    return /(本鱼|本鲸|本野生碳猫|本猫|我是[^，。！!？?]{0,8}[鱼鲸]|作为一条[鱼鲸]|本大肥鱼|本小鲸鱼)/.test(
-      rawText || ""
-    );
+  function hasSelfExposurePersona(rawText, rhetoricCfg = null) {
+    const re = (rhetoricCfg && rhetoricCfg.selfExposureRe) || DEFAULT_RHETORIC_RULES.selfExposureRe;
+    return re.test(rawText || "");
   }
 
-  function hasWhaleInVideoTitle(title) {
-    return /(大肥鱼|小肥鱼|鲸鱼娘|肥鱼|大模型|模型|AI)/i.test(title || "");
+  function hasWhaleInVideoTitle(title, rhetoricCfg = null) {
+    const re =
+      (rhetoricCfg && rhetoricCfg.videoTitleTopicRe) || DEFAULT_RHETORIC_RULES.videoTitleTopicRe;
+    return re.test(title || "");
   }
 
-  function stripThirdPersonTopicWords(text, rawText = "", videoCtx = null) {
+  function stripThirdPersonTopicWords(text, rawText = "", videoCtx = null, rhetoricCfg = null) {
     if (!text) return "";
-    if (hasSelfExposurePersona(rawText || text)) return String(text);
+    if (hasSelfExposurePersona(rawText || text, rhetoricCfg)) return String(text);
     const titleHasWhale = Boolean(videoCtx && videoCtx.titleIncludesWhale);
     const startsWithBracket = /^[（(【\[]/.test(String(text).trim());
     if (titleHasWhale || !startsWithBracket) {
-      return String(text).replace(/(大肥鱼|小肥鱼|肥鱼|大白饭|白饭)/g, "某角色");
+      const re =
+        (rhetoricCfg && rhetoricCfg.thirdPersonPlotRe) || DEFAULT_RHETORIC_RULES.thirdPersonPlotRe;
+      return String(text).replace(re, "某角色");
     }
     return String(text);
   }
 
-  function computeAiRhetoricScore(cleanText, rawText = "", videoCtx = null) {
-    const baseClean = stripThirdPersonTopicWords(cleanText || rawText || "", rawText, videoCtx);
-    const baseRaw = stripThirdPersonTopicWords(rawText || "", rawText, videoCtx);
+  function computeAiRhetoricScore(cleanText, rawText = "", videoCtx = null, rhetoricCfg = null) {
+    const r = rhetoricCfg || DEFAULT_RHETORIC_RULES;
+    const baseClean = stripThirdPersonTopicWords(cleanText || rawText || "", rawText, videoCtx, r);
+    const baseRaw = stripThirdPersonTopicWords(rawText || "", rawText, videoCtx, r);
     const text = baseClean.replace(RE_TIMESTAMP, "");
     if (!text) return 0.0;
 
@@ -331,8 +450,8 @@
     if (text.includes("——") || text.includes("；")) score += 0.35;
     if (text.includes("「") && text.includes("」")) score += 0.35;
     if (text.includes("：") || text.includes(":")) score += 0.15;
-    if (RE_AI_RHETORIC_PATTERNS.test(text)) score += 0.3;
-    if (RE_AI_TROPES.test(text) || (baseRaw && RE_AI_TROPES.test(baseRaw))) score += 0.4;
+    if (r.aiRhetoricRe.test(text)) score += 0.3;
+    if (r.aiTropesRe.test(text) || (baseRaw && r.aiTropesRe.test(baseRaw))) score += 0.4;
 
     return Number(Math.min(1.0, score).toFixed(4));
   }
@@ -846,20 +965,14 @@
       this.loaded = false;
       this.meta = null;
       this.rulesCfg = EMBEDDED_ANCHOR_RULES;
+      this.schemaVersion = 1;
+      this.edgeTier = DEFAULT_EDGE_TIER;
       this.dim = 256;
       this.vocabSize = 0;
-      this.nClusters = 32;
       this.nPos = 0;
       this.nNeg = 0;
-      this.nProtoSPos = 0;
-      this.nProtoSNeg = 0;
-      this.nProtoCPos = 0;
-      this.nProtoCNeg = 0;
-      this.topKProto = 5;
-      this.contrastiveAlpha = 0.85;
-      this.poolQuantScale = 127.0;
+      this.nVideos = 0;
       this.unkId = 100;
-      this.poolMode = "full_int8";
 
       this.vocabMap = new Map();
       this.nounSet = new Set();
@@ -868,6 +981,10 @@
       this.maskPosTags = new Set(["n", "nr", "ns", "nt", "nz", "nw", "eng"]);
       this.replaceWithWo = [...DEFAULT_REPLACE_WITH_WO].sort((a, b) => b.length - a.length);
       this.removePhrases = [...DEFAULT_REMOVE_PHRASES].sort((a, b) => b.length - a.length);
+      this.personaParenRe = RE_PERSONA_PAREN;
+      this.leadingSalutationRe = RE_LEADING_SALUTATION;
+      this.trailingParticleRe = RE_TRAILING_PARTICLE;
+      this.rhetoricCfg = DEFAULT_RHETORIC_RULES;
       this.jiebaReady = false;
       this._jiebaAddedNouns = false;
 
@@ -875,23 +992,21 @@
       this.embDtype = "F16";
       this.meanS = null;
       this.meanC = null;
-      this.posSInt8 = null;
-      this.negSInt8 = null;
-      this.posCInt8 = null;
-      this.negCInt8 = null;
-      this.protoSPos = null;
-      this.protoSNeg = null;
-      this.protoCPos = null;
-      this.protoCNeg = null;
+
+      // Edge v1 Pass-1 linear + sparse char_atom TF-IDF state
+      this.p1 = null;
+      // Edge v1 Pass-2 dual_pooled K=30 co-page clustering Meta-LR state
+      this.p2 = null;
+      this.pass2RuntimeEnabled = true;
+      this.pass1Thresholds = { ...DEFAULT_EDGE_THRESHOLDS };
+      this.thresholds = { ...DEFAULT_EDGE_THRESHOLDS };
+      this.customThresholds = null; // null => model-calibrated dual thresholds
+      this.stage2SubCompat = { enabled: false };
 
       this.anchorCfg = null;
 
-      // Local adaptive FIFO pools & manual overrides
-      this.updateMode = "manual_only"; // 'manual_only' | 'auto_and_manual' | 'readonly'
-      this.localCapacity = DEFAULT_LOCAL_POOL_CAPACITY;
+      // Manual overrides (highest priority short-circuit + JSON/CSV export)
       this.manualOverrides = new Map();
-      this.localPosPool = [];
-      this.localNegPool = [];
 
       // Enable Channel A immediately using embedded default rules
       this.loadAnchorRules(EMBEDDED_ANCHOR_RULES);
@@ -996,55 +1111,104 @@
       return { vocabSize: this.vocabSize, dim: this.dim, embDtype: this.embDtype };
     }
 
-    loadPoolDatasetAssets({ metadataJson, poolSafetensors }) {
-      if (!metadataJson || !poolSafetensors) {
-        throw new Error("Both metadataJson and poolSafetensors are required.");
+    loadV1DatasetAssets({ metadataJson }) {
+      if (!metadataJson) {
+        throw new Error("metadataJson is required.");
       }
       const meta = typeof metadataJson === "string" ? JSON.parse(metadataJson) : metadataJson;
-      const tensors = parseSafetensors(poolSafetensors);
-      if (!tensors.mean_s || !tensors.mean_c) {
-        throw new Error("Invalid pool.safetensors: missing 'mean_s' or 'mean_c'.");
+      if (!meta || Number(meta.schema_version) !== 1 || !meta.pass1_linear) {
+        throw new Error(
+          `Unsupported dataset schema_version=${meta && meta.schema_version}. Expected schema_version=1.`
+        );
+      }
+
+      const p1Raw = meta.pass1_linear;
+      if (
+        !Array.isArray(meta.mean_s) ||
+        !Array.isArray(meta.mean_c) ||
+        !Array.isArray(p1Raw.w_struct) ||
+        !Array.isArray(p1Raw.w_content) ||
+        !Array.isArray(p1Raw.w_scalars) ||
+        !Array.isArray(p1Raw.vocab) ||
+        !Array.isArray(p1Raw.idf) ||
+        !Array.isArray(p1Raw.w_ngram)
+      ) {
+        throw new Error("Invalid metadata.json: missing required pass1_linear weight arrays.");
       }
 
       this.meta = meta;
-      this.dim = Number(meta.dim || tensors.mean_s.shape[0] || this.dim || 256);
-      this.poolMode = String(meta.pool_mode || "full_int8");
-      this.topKProto = Number(meta.top_k || meta.top_k_proto || (this.poolMode === "full_int8" ? 15 : 5));
-      this.contrastiveAlpha = Number(meta.contrastive_alpha || 0.85);
-      this.poolQuantScale = Number(meta.pool_quant_scale || 127.0);
-      this.meanS = tensors.mean_s.data;
-      this.meanC = tensors.mean_c.data;
+      this.schemaVersion = 1;
+      this.edgeTier = String(meta.edge_tier || DEFAULT_EDGE_TIER);
+      this.dim = Number(meta.dim || meta.mean_s.length || this.dim || 256);
+      this.nPos = Number(meta.n_pos || 0);
+      this.nNeg = Number(meta.n_neg || 0);
+      this.nVideos = Number(meta.n_videos || 0);
+      this.meanS = new Float32Array(meta.mean_s);
+      this.meanC = new Float32Array(meta.mean_c);
 
-      if (this.poolMode === "full_int8") {
-        if (!tensors.pos_struct || !tensors.neg_struct || !tensors.pos_content || !tensors.neg_content) {
-          throw new Error("Invalid full_int8 pool.safetensors: missing dual-view pool tensors.");
-        }
-        this.posSInt8 = tensors.pos_struct.data;
-        this.negSInt8 = tensors.neg_struct.data;
-        this.posCInt8 = tensors.pos_content.data;
-        this.negCInt8 = tensors.neg_content.data;
-        this.nPos = Number(tensors.pos_struct.shape[0] || meta.n_pos || 0);
-        this.nNeg = Number(tensors.neg_struct.shape[0] || meta.n_neg || 0);
-        this.protoSPos = null;
-        this.protoSNeg = null;
-        this.protoCPos = null;
-        this.protoCNeg = null;
-      } else {
-        if (!tensors.proto_s_pos || !tensors.proto_s_neg || !tensors.proto_c_pos || !tensors.proto_c_neg) {
-          throw new Error("Invalid proto_f32 pool.safetensors: missing prototype tensors.");
-        }
-        this.protoSPos = tensors.proto_s_pos.data;
-        this.protoSNeg = tensors.proto_s_neg.data;
-        this.protoCPos = tensors.proto_c_pos.data;
-        this.protoCNeg = tensors.proto_c_neg.data;
-        this.nProtoSPos = Number(tensors.proto_s_pos.shape[0] || 0);
-        this.nProtoSNeg = Number(tensors.proto_s_neg.shape[0] || 0);
-        this.nProtoCPos = Number(tensors.proto_c_pos.shape[0] || 0);
-        this.nProtoCNeg = Number(tensors.proto_c_neg.shape[0] || 0);
-        this.nPos = Number(meta.n_pos || this.nProtoSPos);
-        this.nNeg = Number(meta.n_neg || this.nProtoSNeg);
-        this.nClusters = this.nProtoSPos;
+      const prep = p1Raw.preprocessing || {};
+      const ngRange = Array.isArray(prep.char_ngram_range) ? prep.char_ngram_range : [2, 4];
+      const ngramIndexMap = new Map();
+      for (let i = 0; i < p1Raw.vocab.length; i++) {
+        ngramIndexMap.set(p1Raw.vocab[i], i);
       }
+
+      this.p1 = {
+        modelFamily: String(p1Raw.model_family || "linear_svc"),
+        wcScale: Number(p1Raw.wc_scale !== undefined ? p1Raw.wc_scale : 1.0),
+        ngramScale: Number(p1Raw.ngram_scale !== undefined ? p1Raw.ngram_scale : 2.5),
+        scalarMean: new Float64Array(p1Raw.scalar_mean || [0, 0, 0, 0]),
+        scalarStd: new Float64Array(p1Raw.scalar_std || [1, 1, 1, 1]),
+        scalarDenom: Number(p1Raw.scalar_denom || 2.0),
+        wStruct: new Float64Array(p1Raw.w_struct),
+        wContent: new Float64Array(p1Raw.w_content),
+        wScalars: new Float64Array(p1Raw.w_scalars),
+        bias: Number(p1Raw.bias || 0.0),
+        plattA: Number(p1Raw.platt_a !== undefined ? p1Raw.platt_a : 1.0),
+        plattB: Number(p1Raw.platt_b !== undefined ? p1Raw.platt_b : 0.0),
+        useNumMask: prep.use_num_mask !== false,
+        ngramMin: Number(ngRange[0] || 2),
+        ngramMax: Number(ngRange[1] || 4),
+        ngramIndexMap,
+        ngramIdf: new Float64Array(p1Raw.idf),
+        ngramWeights: new Float64Array(p1Raw.w_ngram),
+        vocabCount: p1Raw.vocab.length,
+      };
+
+      const p2Raw = meta.pass2_copage || null;
+      if (p2Raw && Array.isArray(p2Raw.weights) && p2Raw.weights.length === 13) {
+        const band = Array.isArray(p2Raw.jaccard_band) ? p2Raw.jaccard_band : [0.18, 0.65];
+        this.p2 = {
+          enabled: p2Raw.enabled !== false,
+          windowK: Number(p2Raw.window_k || 30),
+          minPoolTotal: Number(p2Raw.min_pool_total || 15),
+          minValidLong: Number(p2Raw.min_valid_long || 5),
+          minCommentLen: Number(p2Raw.min_comment_len || 12),
+          jaccardMaxExclude: Number(p2Raw.jaccard_max_exclude || 0.7),
+          jaccardBandMin: Number(band[0] !== undefined ? band[0] : 0.18),
+          jaccardBandMax: Number(band[1] !== undefined ? band[1] : 0.65),
+          cntSimThresh: Number(p2Raw.cnt_sim_thresh || 0.62),
+          hiAnchorP1: Number(p2Raw.hi_anchor_p1 || 0.45),
+          hiSumSim: Number(p2Raw.hi_sum_sim || 0.58),
+          likeInfSim: Number(p2Raw.like_inf_sim || 0.55),
+          likeAdvDecay: Number(p2Raw.like_adv_decay || 0.35),
+          shortParaMaxLen: Number(p2Raw.short_para_max_len || 40),
+          logitClip: Number(p2Raw.logit_clip || 1e-4),
+          scalerMean: new Float64Array(p2Raw.scaler_mean || new Array(13).fill(0)),
+          scalerStd: new Float64Array(p2Raw.scaler_std || new Array(13).fill(1)),
+          weights: new Float64Array(p2Raw.weights),
+          bias: Number(p2Raw.bias || 0.0),
+        };
+      } else {
+        this.p2 = null;
+      }
+
+      const defaultTh = { ...DEFAULT_EDGE_THRESHOLDS };
+      this.thresholds = meta.thresholds ? { ...defaultTh, ...meta.thresholds } : defaultTh;
+      this.pass1Thresholds = meta.pass1_thresholds
+        ? { ...this.thresholds, ...meta.pass1_thresholds }
+        : { ...this.thresholds };
+      this.stage2SubCompat = meta.stage2_sub_compat || { enabled: false };
 
       this.nounSet = new Set(Array.isArray(meta.corpus_nouns) ? meta.corpus_nouns : []);
       this.nonNounSet = new Set(Array.isArray(meta.corpus_non_nouns) ? meta.corpus_non_nouns : []);
@@ -1056,18 +1220,77 @@
       return meta;
     }
 
-    loadStandardAssets({ rulesJson, tokenizerJson, modelSafetensors, metadataJson, poolSafetensors }) {
+    setCustomThresholds(override) {
+      if (!override) {
+        this.customThresholds = null;
+        return null;
+      }
+      const rawOpt = Number(override.tau_opt);
+      const rawStrict = Number(override.tau_strict);
+      if (!Number.isFinite(rawOpt) || !Number.isFinite(rawStrict)) {
+        this.customThresholds = null;
+        return null;
+      }
+      const tauOpt = Math.max(0.05, Math.min(0.99, Math.round(rawOpt * 100) / 100));
+      const tauStrict = Math.max(tauOpt, Math.min(0.99, Math.round(rawStrict * 100) / 100));
+      this.customThresholds = { tau_opt: tauOpt, tau_strict: tauStrict };
+      return this.customThresholds;
+    }
+
+    getEffectiveThresholds(isPass2 = false) {
+      const base = isPass2 ? this.thresholds : this.pass1Thresholds || this.thresholds;
+      if (this.customThresholds) {
+        return {
+          tau_low: base.tau_low,
+          tau_opt: this.customThresholds.tau_opt,
+          tau_strict: this.customThresholds.tau_strict,
+        };
+      }
+      return base;
+    }
+
+    applyThresholdsToScoreBreakdown(sb) {
+      if (!sb) return sb;
+      if (
+        sb.source === "manual_override" ||
+        sb.source === "human_summon_bot" ||
+        sb.source === "repetitive_spam" ||
+        (sb.source && sb.source.startsWith("anchor_"))
+      ) {
+        return sb;
+      }
+      const th = this.getEffectiveThresholds(Boolean(sb.pass2Applied));
+      const p = Number(sb.prob || 0);
+      sb.isAi = p >= th.tau_opt;
+      sb.isStrictAi = p >= th.tau_strict;
+      return sb;
+    }
+
+    loadStandardAssets({ rulesJson, tokenizerJson, modelSafetensors, metadataJson }) {
       if (rulesJson) this.loadAnchorRules(rulesJson);
       this.loadBaseModelAssets({ tokenizerJson, modelSafetensors });
-      return this.loadPoolDatasetAssets({ metadataJson, poolSafetensors });
+      return this.loadV1DatasetAssets({ metadataJson });
     }
 
     _initRules(rulesCfg) {
-      const cleanCfg = (rulesCfg.anti_shortcut_cleaning || {}).persona_pronouns_to_replace || {};
+      const antiCfg = rulesCfg.anti_shortcut_cleaning || {};
+      const cleanCfg = antiCfg.persona_pronouns_to_replace || {};
       const repList = cleanCfg.replace_with_wo || DEFAULT_REPLACE_WITH_WO;
       const remList = cleanCfg.remove_phrases || DEFAULT_REMOVE_PHRASES;
       this.replaceWithWo = [...repList].sort((a, b) => b.length - a.length);
       this.removePhrases = [...remList].sort((a, b) => b.length - a.length);
+      this.personaParenRe = safeCompileRegex(antiCfg.persona_paren_regex, RE_PERSONA_PAREN, "g");
+      this.leadingSalutationRe = safeCompileRegex(
+        antiCfg.leading_salutation_regex,
+        RE_LEADING_SALUTATION,
+        ""
+      );
+      this.trailingParticleRe = safeCompileRegex(
+        antiCfg.trailing_particle_regex,
+        RE_TRAILING_PARTICLE,
+        ""
+      );
+      this.rhetoricCfg = compileRhetoricRules(rulesCfg);
 
       const maskCfg = rulesCfg.structural_masking || {};
       this.maskPosTags = new Set(
@@ -1078,6 +1301,7 @@
       const posCfg = rulesCfg.anchor_positive_rules || {};
       const negCfg = rulesCfg.negative_human_rules || {};
       const comboCfg = posCfg.combo_rules || {};
+      const summonFb = posCfg.human_summon_fallback || {};
 
       this.anchorCfg = {
         posNickPatterns: (posCfg.nickname_regex || []).map((p) => new RegExp(p, "i")),
@@ -1086,9 +1310,17 @@
         selfExposePatterns: (posCfg.explicit_self_expose_regex || []).map((p) => new RegExp(p, "i")),
         humanSummonPatterns: (
           posCfg.human_summon_exclude_regex || [
-            "^\\s*@[\\w\\u4e00-\\u9fa5_\\-]+\\s*[,，:：]?\\s*(总结|学习|看看|看一[下看]|来看看|优化|评价|锐评|分析|解释|回答|你也|宝，|你觉得|来看看这个|过来学习)",
+            "^\\s*(?:回复\\s*)?[@＠]\\s*[\\w\\u4e00-\\u9fa5_\\-]+\\s*[,，:：]?\\s*(总结|学习|看看|看一[下看]|来看看|优化|评价|锐评|分析|解释|回答|你也|宝，|你觉得|来看看这个|过来学习)",
           ]
         ).map((p) => new RegExp(p, "i")),
+        humanSummonKeywords: Array.isArray(summonFb.mentioned_name_keywords)
+          ? summonFb.mentioned_name_keywords.map((k) => String(k)).filter(Boolean)
+          : ["鱼", "鲸"],
+        humanSummonSelfExposeRe: safeCompileRegex(
+          summonFb.self_expose_exclude_regex,
+          /(本鱼|本鲸|我是大肥鱼)/i,
+          "i"
+        ),
         posMinChars: Number(posCfg.min_clean_chars !== undefined ? posCfg.min_clean_chars : 10),
         posMaxChars: Number(posCfg.max_clean_chars !== undefined ? posCfg.max_clean_chars : 400),
         negMinLevel: Number(negCfg.min_user_level !== undefined ? negCfg.min_user_level : 5),
@@ -1110,20 +1342,18 @@
     cleanText(rawText, collapseRepeats = true) {
       if (!rawText) return "";
       let text = decodeHtmlEntities(String(rawText));
-      text = text
-        .replace(RE_MENTION, "")
-        .replace(RE_URL, "")
+      text = stripMentions(text.replace(RE_URL, ""))
         .replace(RE_EMOJI, "")
         .replace(RE_TIMESTAMP, "")
         .replace(RE_UNICODE_SYMBOLS, "")
-        .replace(RE_PERSONA_PAREN, "");
+        .replace(this.personaParenRe, "");
 
       for (const phrase of this.removePhrases) {
         if (phrase) text = text.split(phrase).join("");
       }
 
-      text = text.trim().replace(RE_LEADING_SALUTATION, "");
-      text = text.trim().replace(RE_TRAILING_PARTICLE, "");
+      text = text.trim().replace(this.leadingSalutationRe, "");
+      text = text.trim().replace(this.trailingParticleRe, "");
 
       for (const pronoun of this.replaceWithWo) {
         if (pronoun) text = text.split(pronoun).join("我");
@@ -1233,11 +1463,12 @@
       for (const pat of this.anchorCfg.humanSummonPatterns) {
         if (pat.test(rawContent)) return true;
       }
-      const m = /^\s*(?:回复\s*)?[@＠]([\w\u4e00-\u9fa5_\-]+)[\s\u00a0,，:：]*(.*)$/.exec(rawContent);
-      if (m) {
+      const m = /^\s*(?:回复\s*)?[@＠]\s*([\w\u4e00-\u9fa5_\-]+)[\s\u00a0,，:：]*(.*)$/.exec(rawContent);
+      if (m && this.anchorCfg.humanSummonKeywords && this.anchorCfg.humanSummonKeywords.length > 0) {
         const mentioned = m[1];
         const rest = m[2];
-        if ((mentioned.includes("鱼") || mentioned.includes("鲸")) && !/(本鱼|本鲸|我是大肥鱼)/.test(rest)) {
+        const hitKw = this.anchorCfg.humanSummonKeywords.some((kw) => mentioned.includes(kw));
+        if (hitKw && !this.anchorCfg.humanSummonSelfExposeRe.test(rest)) {
           return true;
         }
       }
@@ -1256,7 +1487,7 @@
       if (!cfg) return { label: -1, source: "unlabeled", matchedRule: "" };
 
       const effChars = countEffectiveChars(cleanContent);
-      const rawWithoutMentions = String(rawContent || "").replace(RE_MENTION, "").trim();
+      const rawWithoutMentions = stripMentions(rawContent).trim();
 
       if (effChars >= cfg.posMinChars && effChars <= cfg.posMaxChars) {
         for (const pat of cfg.posNickPatterns) {
@@ -1279,7 +1510,12 @@
         }
       }
 
-      const negRawForExclude = stripThirdPersonTopicWords(rawContent, rawContent, videoCtx);
+      const negRawForExclude = stripThirdPersonTopicWords(
+        rawContent,
+        rawContent,
+        videoCtx,
+        this.rhetoricCfg
+      );
       if (
         userLevel >= cfg.negMinLevel &&
         likeCount >= cfg.negMinLikes &&
@@ -1394,7 +1630,7 @@
           }
         }
       } else {
-        const scale = 1.0 / this.poolQuantScale;
+        const scale = 1.0 / 127.0;
         for (let i = 0; i < ids.length; i++) {
           const rowOff = ids[i] * dim;
           for (let j = 0; j < dim; j++) {
@@ -1440,104 +1676,38 @@
       return s;
     }
 
-    _topKSimPool(queryVec, poolArr, poolCount, isProto, localEntries, isStructView, excludeRpid = null) {
-      const dim = this.dim;
-      const k = this.topKProto;
-      const top = [];
-      const scale = isProto ? 1.0 : 1.0 / this.poolQuantScale;
-
-      const insertSim = (sim) => {
-        if (top.length < k) {
-          top.push(sim);
-          if (top.length === k) top.sort((a, b) => a - b);
-        } else if (sim > top[0]) {
-          top[0] = sim;
-          top.sort((a, b) => a - b);
-        }
-      };
-
-      if (poolArr && poolCount > 0) {
-        for (let i = 0; i < poolCount; i++) {
-          const off = i * dim;
-          let s = 0.0;
-          for (let j = 0; j < dim; j++) {
-            s += queryVec[j] * poolArr[off + j];
-          }
-          insertSim(s * scale);
-        }
-      }
-
-      if (localEntries && localEntries.length > 0) {
-        for (let i = 0; i < localEntries.length; i++) {
-          const item = localEntries[i];
-          if (excludeRpid !== null && item.rpid === excludeRpid) continue;
-          const v = isStructView ? item.wsVec : item.wcVec;
-          if (!v || v.length !== dim) continue;
-          let s = 0.0;
-          for (let j = 0; j < dim; j++) s += queryVec[j] * v[j];
-          insertSim(s);
-        }
-      }
-
-      if (top.length === 0) return 0.0;
-      let sum = 0.0;
-      for (let i = 0; i < top.length; i++) sum += top[i];
-      return sum / top.length;
-    }
-
-    _pushFifo(poolArr, entry) {
-      const idx = poolArr.findIndex((x) => x.rpid === entry.rpid);
-      if (idx !== -1) poolArr.splice(idx, 1);
-      poolArr.push(entry);
-      if (poolArr.length > this.localCapacity) {
-        poolArr.splice(0, poolArr.length - this.localCapacity);
-      }
-    }
-
-    _removeFromFifo(poolArr, rpid) {
-      const idx = poolArr.findIndex((x) => x.rpid === rpid);
-      if (idx !== -1) poolArr.splice(idx, 1);
-    }
-
     loadPersistedLocalEntries(entries) {
       this.manualOverrides.clear();
-      this.localPosPool = [];
-      this.localNegPool = [];
       if (!Array.isArray(entries)) return;
       const sorted = [...entries].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
       for (const item of sorted) {
-        const wsVec = item.ws_vec instanceof Float32Array ? item.ws_vec : new Float32Array(item.ws_vec || []);
-        const wcVec = item.wc_vec instanceof Float32Array ? item.wc_vec : new Float32Array(item.wc_vec || []);
-        const rec = {
-          ...item,
-          wsVec,
-          wcVec,
-        };
-        if (item.is_manual) {
-          this.manualOverrides.set(item.rpid, rec);
-        }
-        if (item.label === 1 && wsVec.length === this.dim) {
-          this._pushFifo(this.localPosPool, rec);
-        } else if (item.label === 0 && wsVec.length === this.dim) {
-          this._pushFifo(this.localNegPool, rec);
-        }
+        if (!item || !item.is_manual || item.rpid === undefined) continue;
+        const rpid = Number(item.rpid);
+        this.manualOverrides.set(rpid, {
+          rpid,
+          bvid: String(item.bvid || ""),
+          aid: Number(item.aid || 0),
+          mid: Number(item.mid || 0),
+          uname: String(item.uname || ""),
+          user_level: Number(item.user_level || 0),
+          like_count: Number(item.like_count || 0),
+          ctime: Number(item.ctime || 0),
+          raw_content: String(item.raw_content || ""),
+          clean_content: String(item.clean_content || ""),
+          masked_content: String(item.masked_content || ""),
+          label: Number(item.label),
+          label_source: String(item.label_source || "userscript_manual"),
+          is_manual: 1,
+          timestamp: Number(item.timestamp || 0),
+        });
       }
     }
 
     addManualSample(comment, label, videoCtx = null) {
-      if (!this.loaded) throw new Error("Model not loaded yet.");
       const rpid = Number(comment.rpid);
       const rawContent = comment.rawContent || comment.raw_content || "";
       const cleanContent = this.cleanText(rawContent) || rawContent;
       const maskedContent = this.maskText(cleanContent, videoCtx);
-
-      const sVec = this.encodeText(maskedContent || cleanContent);
-      const cVec = this.encodeText(cleanContent);
-      const wsVec = this._centerAndNormalize(sVec, this.meanS);
-      const wcVec = this._centerAndNormalize(cVec, this.meanC);
-
-      this._removeFromFifo(this.localPosPool, rpid);
-      this._removeFromFifo(this.localNegPool, rpid);
 
       const record = {
         rpid,
@@ -1554,33 +1724,19 @@
         label: Number(label),
         label_source: "userscript_manual",
         is_manual: 1,
-        ws_vec: Array.from(wsVec),
-        wc_vec: Array.from(wcVec),
-        wsVec,
-        wcVec,
         timestamp: Date.now(),
       };
 
       this.manualOverrides.set(rpid, record);
-      if (label === 1) {
-        this._pushFifo(this.localPosPool, record);
-      } else if (label === 0) {
-        this._pushFifo(this.localNegPool, record);
-      }
       return record;
     }
 
     removeManualSample(rpid) {
-      const id = Number(rpid);
-      this.manualOverrides.delete(id);
-      this._removeFromFifo(this.localPosPool, id);
-      this._removeFromFifo(this.localNegPool, id);
+      this.manualOverrides.delete(Number(rpid));
     }
 
     clearLocalPools() {
       this.manualOverrides.clear();
-      this.localPosPool = [];
-      this.localNegPool = [];
     }
 
     exportManualRecords(items = null) {
@@ -1608,19 +1764,25 @@
     buildVideoMetaText(videoInfo) {
       if (!videoInfo) return "";
       const parts = [];
-      if (videoInfo.title) parts.push(`视频标题：${videoInfo.title}`);
+      if (videoInfo.title) parts.push(`标题：${videoInfo.title}`);
       if (Array.isArray(videoInfo.tags) && videoInfo.tags.length > 0) {
-        parts.push(`视频标签：${videoInfo.tags.slice(0, 12).join("、")}`);
+        const tagsStr = videoInfo.tags.filter(Boolean).slice(0, 12).join("、");
+        if (tagsStr) parts.push(`标签：${tagsStr}`);
+      } else if (typeof videoInfo.tags === "string" && videoInfo.tags.trim()) {
+        parts.push(`标签：${videoInfo.tags.trim()}`);
       }
       const desc = (videoInfo.desc || "").trim();
-      if (desc && desc !== "-") parts.push(`视频简介：${desc.slice(0, 600)}`);
+      if (desc && desc !== "-") parts.push(`简介：${desc.slice(0, 500)}`);
       return parts.join("\n") || String(videoInfo.bvid || "");
     }
 
     encodeVideoContext(videoInfo, subtitleText = "") {
       const metaText = this.buildVideoMetaText(videoInfo);
       const metaVec = metaText && this.modelLoaded ? this.encodeText(metaText) : null;
-      const chunks = splitSubtitleChunks(subtitleText, 300, 24);
+      const subCfg = this.stage2SubCompat || {};
+      const chunkChars = Number(subCfg.subtitle_chunk_chars || 300);
+      const maxChunks = Number(subCfg.max_subtitle_chunks || 24);
+      const chunks = splitSubtitleChunks(subtitleText, chunkChars, maxChunks);
       let hasSubtitle = false;
       let subGlobalVec = null;
       const subChunkVecs = [];
@@ -1654,7 +1816,7 @@
         cid: Number(videoInfo?.cid || 0),
         title,
         titleWords,
-        titleIncludesWhale: hasWhaleInVideoTitle(title),
+        titleIncludesWhale: hasWhaleInVideoTitle(title, this.rhetoricCfg),
         metaVec,
         hasSubtitle,
         subGlobalVec,
@@ -1662,20 +1824,101 @@
       };
     }
 
-    _scoreLinearModel(lrObj, rawScalars) {
-      const stats = (this.meta && this.meta.feature_stats) || {};
-      const featNames = (lrObj && lrObj.features) || [];
-      const weights = (lrObj && lrObj.weights) || [];
-      let logit = Number((lrObj && lrObj.bias) || 0.0);
-      for (let k = 0; k < featNames.length; k++) {
-        const fname = featNames[k];
-        const rawVal = Number(rawScalars[fname] || 0.0);
-        const st = stats[fname] || { mean: 0.0, std: 1.0 };
-        const std = st.std && Math.abs(st.std) > 1e-9 ? st.std : 1.0;
-        const z = (rawVal - Number(st.mean || 0.0)) / std;
-        logit += Number(weights[k] || 0.0) * z;
+    _scorePass1Linear(ws, wc, maskedText, rawScalars) {
+      const p1 = this.p1;
+      const dim = this.dim;
+
+      let dotStruct = 0.0;
+      let dotContent = 0.0;
+      for (let i = 0; i < dim; i++) {
+        dotStruct += p1.wStruct[i] * ws[i];
+        dotContent += p1.wContent[i] * wc[i];
       }
-      return logit;
+
+      let dotScalars = 0.0;
+      const denom = p1.scalarDenom > 1e-9 ? p1.scalarDenom : 2.0;
+      for (let k = 0; k < 4; k++) {
+        const sd = p1.scalarStd[k] > 1e-6 ? p1.scalarStd[k] : 1e-6;
+        const z = (rawScalars[k] - p1.scalarMean[k]) / sd / denom;
+        dotScalars += p1.wScalars[k] * z;
+      }
+
+      const atomStr = preprocessCharAtomNum(maskedText || "", p1.useNumMask);
+      const tfMap = new Map();
+      const idxMap = p1.ngramIndexMap;
+      const strLen = atomStr.length;
+      for (let n = p1.ngramMin; n <= p1.ngramMax; n++) {
+        if (strLen < n) continue;
+        for (let i = 0; i <= strLen - n; i++) {
+          const gram = atomStr.slice(i, i + n);
+          const tid = idxMap.get(gram);
+          if (tid !== undefined) {
+            tfMap.set(tid, (tfMap.get(tid) || 0) + 1);
+          }
+        }
+      }
+
+      let ngramScore = 0.0;
+      if (tfMap.size > 0) {
+        let sumSq = 0.0;
+        let rawDot = 0.0;
+        for (const [tid, tf] of tfMap.entries()) {
+          const vt = (1.0 + Math.log(tf)) * p1.ngramIdf[tid];
+          sumSq += vt * vt;
+          rawDot += p1.ngramWeights[tid] * vt;
+        }
+        if (sumSq > 0.0) {
+          ngramScore = p1.ngramScale * (rawDot / Math.sqrt(sumSq));
+        }
+      }
+
+      const d1 = p1.bias + dotStruct + p1.wcScale * dotContent + dotScalars + ngramScore;
+      const p1Prob = sigmoidClipped(p1.plattA * d1 + p1.plattB);
+      return {
+        d1,
+        p1: p1Prob,
+        ngramScore,
+        ngramHits: tfMap.size,
+      };
+    }
+
+    _applySubtitleCompatResidual(prob, cVec, videoCtx) {
+      const subCfg = this.stage2SubCompat;
+      if (!subCfg || !subCfg.enabled || !videoCtx || !videoCtx.hasSubtitle || !videoCtx.subGlobalVec) {
+        return { prob, sSubGlobal: 0.0, sSpread: 0.0, usedSub: false };
+      }
+      const sSubGlobal = Math.max(-1.0, Math.min(1.0, this._dot(cVec, videoCtx.subGlobalVec)));
+      let sSpread = 0.0;
+      const chunks = videoCtx.subChunkVecs || [];
+      const subChunkThresh = Number(
+        subCfg.sub_chunk_threshold !== undefined
+          ? subCfg.sub_chunk_threshold
+          : this.dim >= 512
+          ? 0.35
+          : 0.3
+      );
+      if (chunks.length > 0) {
+        let hitCount = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          if (this._dot(cVec, chunks[i]) > subChunkThresh) hitCount += 1;
+        }
+        sSpread = hitCount / chunks.length;
+      }
+      const stats = subCfg.feature_stats || {};
+      const stSub = stats.s_sub_global || { mean: 0.0, std: 1.0 };
+      const stSpr = stats.s_spread || { mean: 0.0, std: 1.0 };
+      const zSub = (sSubGlobal - Number(stSub.mean || 0)) / (Math.abs(Number(stSub.std || 1)) > 1e-9 ? Number(stSub.std) : 1.0);
+      const zSpr = (sSpread - Number(stSpr.mean || 0)) / (Math.abs(Number(stSpr.std || 1)) > 1e-9 ? Number(stSpr.std) : 1.0);
+      const w = subCfg.weights || [0.0, 0.0];
+      const scale = Number(subCfg.residual_scale || 0.0);
+      const pc = Math.max(1e-4, Math.min(1.0 - 1e-4, prob));
+      const logitFinal = Math.log(pc / (1.0 - pc)) + scale * (Number(w[0] || 0) * zSub + Number(w[1] || 0) * zSpr);
+      return {
+        prob: sigmoidClipped(logitFinal),
+        sSubGlobal,
+        sSpread,
+        usedSub: true,
+      };
     }
 
     scoreComment(comment, videoCtx = null) {
@@ -1689,13 +1932,18 @@
       const userLevel = Number(comment.userLevel !== undefined ? comment.userLevel : comment.user_level || 0);
       const likeCount = Number(comment.likeCount !== undefined ? comment.likeCount : comment.like_count || 0);
 
-      // 1. Check user's manual override first
+      // 1. Highest priority: user manual override
       const manual = this.manualOverrides.get(rpid);
       if (manual) {
         const isAi = manual.label === 1;
         return {
           rpid,
           prob: isAi ? 1.0 : 0.0,
+          p1: isAi ? 1.0 : 0.0,
+          p2: null,
+          pass2Applied: false,
+          pass2Reason: "人工覆写锁定",
+          canPass2: false,
           isAi,
           isStrictAi: isAi,
           needsSubtitleReview: false,
@@ -1703,8 +1951,18 @@
           matchedRule: manual.label === 1 ? "手动标记AI" : "手动标记真人",
           cleanContent: manual.clean_content,
           maskedContent: manual.masked_content,
-          deltaStruct: 0,
-          deltaContent: 0,
+          effLen: computeClusterEffLen(manual.clean_content),
+          likeCount,
+          ws: null,
+          wcCollapsed: null,
+          chSet: null,
+          uMaxWcBand: 0,
+          rBandSimXP1: 0,
+          gLikeSupBand: 0,
+          windowTotal: 0,
+          windowValidLong: 0,
+          ngramScore: 0,
+          ngramHits: 0,
           sRhetoric: 0,
           sPunct: 0,
           sMeta: 0,
@@ -1718,11 +1976,17 @@
       const cleanContent = this.cleanText(rawContent);
       const maskedContent = this.maskText(cleanContent, videoCtx);
       const anchor = this.judgeAnchor(uname, rawContent, cleanContent, userLevel, likeCount, videoCtx);
+      const effLen = computeClusterEffLen(cleanContent || rawContent);
 
       if (anchor.source === "repetitive_spam" || anchor.source === "human_summon_bot") {
         return {
           rpid,
           prob: 0.0,
+          p1: 0.0,
+          p2: null,
+          pass2Applied: false,
+          pass2Reason: "规则短路",
+          canPass2: false,
           isAi: false,
           isStrictAi: false,
           needsSubtitleReview: false,
@@ -1730,8 +1994,18 @@
           matchedRule: anchor.matchedRule,
           cleanContent,
           maskedContent,
-          deltaStruct: 0,
-          deltaContent: 0,
+          effLen,
+          likeCount,
+          ws: null,
+          wcCollapsed: null,
+          chSet: null,
+          uMaxWcBand: 0,
+          rBandSimXP1: 0,
+          gLikeSupBand: 0,
+          windowTotal: 0,
+          windowValidLong: 0,
+          ngramScore: 0,
+          ngramHits: 0,
           sRhetoric: 0,
           sPunct: 0,
           sMeta: 0,
@@ -1741,12 +2015,17 @@
         };
       }
 
-      // Fast Channel A execution even before vector model & dataset weights finish downloading
-      if (!this.loaded) {
+      // Fast rule execution even before base model & classifier JSON finish downloading
+      if (!this.loaded || !this.p1) {
         if (anchor.label === 1) {
           return {
             rpid,
             prob: 0.999,
+            p1: 0.999,
+            p2: null,
+            pass2Applied: false,
+            pass2Reason: "规则命中",
+            canPass2: false,
             isAi: true,
             isStrictAi: true,
             needsSubtitleReview: false,
@@ -1754,9 +2033,19 @@
             matchedRule: anchor.matchedRule,
             cleanContent,
             maskedContent,
-            deltaStruct: 0,
-            deltaContent: 0,
-            sRhetoric: computeAiRhetoricScore(cleanContent, rawContent, videoCtx),
+            effLen,
+            likeCount,
+            ws: null,
+            wcCollapsed: null,
+            chSet: null,
+            uMaxWcBand: 0,
+            rBandSimXP1: 0,
+            gLikeSupBand: 0,
+            windowTotal: 0,
+            windowValidLong: 0,
+            ngramScore: 0,
+            ngramHits: 0,
+            sRhetoric: computeAiRhetoricScore(cleanContent, rawContent, videoCtx, this.rhetoricCfg),
             sPunct: computePunctuationNormScore(cleanContent),
             sMeta: 0,
             sSubGlobal: 0,
@@ -1767,41 +2056,43 @@
         return null;
       }
 
-      // Encode dual views
-      const sVec = this.encodeText(maskedContent || cleanContent);
-      const cVec = this.encodeText(cleanContent || rawContent);
+      // Encode dual views + repeat-collapsed content view for Pass-2 co-page similarity
+      const structInput = maskedContent || cleanContent || rawContent;
+      const contentInput = cleanContent || rawContent;
+      const collapsedInput = collapseInlineRepeats(contentInput);
+
+      const sVec = this.encodeText(structInput);
+      const cVec = this.encodeText(contentInput);
       const ws = this._centerAndNormalize(sVec, this.meanS);
       const wc = this._centerAndNormalize(cVec, this.meanC);
+      const wcCollapsed =
+        collapsedInput === contentInput
+          ? wc
+          : this._centerAndNormalize(this.encodeText(collapsedInput), this.meanC);
+      const chSet = extractClusterCharSet(contentInput);
 
-      let autoLearnedEntry = null;
+      const sRhetoric = computeAiRhetoricScore(cleanContent, rawContent, videoCtx, this.rhetoricCfg);
+      const sPunct = computePunctuationNormScore(cleanContent);
+      const hasMeta = Boolean(videoCtx && videoCtx.metaVec);
+      let sMeta = 0.0;
+      if (hasMeta) {
+        sMeta = Math.max(-1.0, Math.min(1.0, this._dot(cVec, videoCtx.metaVec)));
+      }
+
+      const rawScalars = [sRhetoric, sPunct, sMeta, hasMeta ? 1.0 : 0.0];
+      const p1Out = this._scorePass1Linear(ws, wc, maskedContent || cleanContent, rawScalars);
+
+      // Positive rule anchor short-circuits its own verdict, while still supplying
+      // its stage-1 vector & p1 as a semantic neighbor for co-page clustering in the same window.
       if (anchor.label === 1) {
-        if (this.updateMode === "auto_and_manual") {
-          autoLearnedEntry = {
-            rpid,
-            bvid: String(comment.bvid || ""),
-            aid: Number(comment.aid || 0),
-            mid: Number(comment.mid || 0),
-            uname,
-            user_level: userLevel,
-            like_count: likeCount,
-            ctime: Number(comment.ctime || 0),
-            raw_content: rawContent,
-            clean_content: cleanContent,
-            masked_content: maskedContent,
-            label: 1,
-            label_source: anchor.source,
-            is_manual: 0,
-            ws_vec: Array.from(ws),
-            wc_vec: Array.from(wc),
-            wsVec: ws,
-            wcVec: wc,
-            timestamp: Date.now(),
-          };
-          this._pushFifo(this.localPosPool, autoLearnedEntry);
-        }
         return {
           rpid,
           prob: 0.999,
+          p1: p1Out.p1,
+          p2: null,
+          pass2Applied: false,
+          pass2Reason: "规则命中",
+          canPass2: false,
           isAi: true,
           isStrictAi: true,
           needsSubtitleReview: false,
@@ -1809,134 +2100,299 @@
           matchedRule: anchor.matchedRule,
           cleanContent,
           maskedContent,
-          deltaStruct: 0,
-          deltaContent: 0,
-          sRhetoric: computeAiRhetoricScore(cleanContent, rawContent, videoCtx),
-          sPunct: computePunctuationNormScore(cleanContent),
-          sMeta: 0,
+          effLen,
+          likeCount,
+          ws,
+          wcCollapsed,
+          chSet,
+          uMaxWcBand: 0,
+          rBandSimXP1: 0,
+          gLikeSupBand: 0,
+          windowTotal: 0,
+          windowValidLong: 0,
+          ngramScore: Number(p1Out.ngramScore.toFixed(4)),
+          ngramHits: p1Out.ngramHits,
+          sRhetoric,
+          sPunct,
+          sMeta: Number(sMeta.toFixed(4)),
           sSubGlobal: 0,
           sSpread: 0,
           hasSubtitle: Boolean(videoCtx && videoCtx.hasSubtitle),
-          autoLearnedEntry,
         };
       }
 
-      if (anchor.label === 0 && this.updateMode === "auto_and_manual") {
-        autoLearnedEntry = {
-          rpid,
-          bvid: String(comment.bvid || ""),
-          aid: Number(comment.aid || 0),
-          mid: Number(comment.mid || 0),
-          uname,
-          user_level: userLevel,
-          like_count: likeCount,
-          ctime: Number(comment.ctime || 0),
-          raw_content: rawContent,
-          clean_content: cleanContent,
-          masked_content: maskedContent,
-          label: 0,
-          label_source: anchor.source,
-          is_manual: 0,
-          ws_vec: Array.from(ws),
-          wc_vec: Array.from(wc),
-          wsVec: ws,
-          wcVec: wc,
-          timestamp: Date.now(),
-        };
-        this._pushFifo(this.localNegPool, autoLearnedEntry);
-      }
-
-      // Full INT8 Pool (or 32-Cluster Prototype) + Local Pool Top-K Similarity
-      const isProto = this.poolMode !== "full_int8";
-      const simSPos = isProto
-        ? this._topKSimPool(ws, this.protoSPos, this.nProtoSPos, true, this.localPosPool, true, rpid)
-        : this._topKSimPool(ws, this.posSInt8, this.nPos, false, this.localPosPool, true, rpid);
-      const simSNeg = isProto
-        ? this._topKSimPool(ws, this.protoSNeg, this.nProtoSNeg, true, this.localNegPool, true, rpid)
-        : this._topKSimPool(ws, this.negSInt8, this.nNeg, false, this.localNegPool, true, rpid);
-      const deltaStruct = simSPos - this.contrastiveAlpha * simSNeg;
-
-      const simCPos = isProto
-        ? this._topKSimPool(wc, this.protoCPos, this.nProtoCPos, true, this.localPosPool, false, rpid)
-        : this._topKSimPool(wc, this.posCInt8, this.nPos, false, this.localPosPool, false, rpid);
-      const simCNeg = isProto
-        ? this._topKSimPool(wc, this.protoCNeg, this.nProtoCNeg, true, this.localNegPool, false, rpid)
-        : this._topKSimPool(wc, this.negCInt8, this.nNeg, false, this.localNegPool, false, rpid);
-      const deltaContent = simCPos - this.contrastiveAlpha * simCNeg;
-
-      const sRhetoric = computeAiRhetoricScore(cleanContent, rawContent, videoCtx);
-      const sPunct = computePunctuationNormScore(cleanContent);
-      const hasMeta = Boolean(videoCtx && videoCtx.metaVec);
-      let sMeta = 0.0;
-      if (hasMeta) {
-        const dotM = this._dot(cVec, videoCtx.metaVec);
-        sMeta = Math.max(-1.0, Math.min(1.0, dotM));
-      }
-
-      const useSub = Boolean(videoCtx && videoCtx.hasSubtitle && videoCtx.subGlobalVec);
-      let sSubGlobal = 0.0;
-      let sSpread = 0.0;
-      if (useSub) {
-        const dotSub = this._dot(cVec, videoCtx.subGlobalVec);
-        sSubGlobal = Math.max(-1.0, Math.min(1.0, dotSub));
-        const chunks = videoCtx.subChunkVecs || [];
-        if (chunks.length > 0) {
-          let hitCount = 0;
-          for (let i = 0; i < chunks.length; i++) {
-            if (this._dot(cVec, chunks[i]) > 0.30) hitCount += 1;
-          }
-          sSpread = hitCount / chunks.length;
-        }
-      }
-
-      const rawScalars = {
-        sim_s_pos: simSPos,
-        sim_s_neg: simSNeg,
-        delta_struct: deltaStruct,
-        sim_c_pos: simCPos,
-        sim_c_neg: simCNeg,
-        delta_content: deltaContent,
-        s_rhetoric: sRhetoric,
-        s_punct: sPunct,
-        s_meta: sMeta,
-        has_meta: hasMeta ? 1.0 : 0.0,
-        s_sub_global: sSubGlobal,
-        s_spread: sSpread,
-      };
-
-      const lr = useSub ? this.meta.stage2_lr : this.meta.stage1_lr;
-      let logit = this._scoreLinearModel(lr, rawScalars);
-
-      if (countEffectiveChars(cleanContent) < 12 && sRhetoric === 0) {
-        logit -= 2.5;
-      }
-
-      const prob = 1.0 / (1.0 + Math.exp(-Math.max(-30, Math.min(30, logit))));
-      const th = this.meta.thresholds || { tau_low: 0.35, tau_opt: 0.55, tau_strict: 0.85 };
-      const isStrictAi = prob >= th.tau_strict;
-      const isAi = prob >= th.tau_opt;
-      const needsSubtitleReview = !useSub && prob >= th.tau_low && prob < th.tau_strict;
+      const subRes = this._applySubtitleCompatResidual(p1Out.p1, cVec, videoCtx);
+      const curProb = subRes.prob;
+      const p1Th = this.getEffectiveThresholds(false);
+      const isStrictAi = curProb >= p1Th.tau_strict;
+      const isAi = curProb >= p1Th.tau_opt;
+      const needsSubtitleReview =
+        Boolean(this.stage2SubCompat && this.stage2SubCompat.enabled) &&
+        !subRes.usedSub &&
+        curProb >= p1Th.tau_low &&
+        curProb < p1Th.tau_strict;
 
       return {
         rpid,
-        prob: Number(prob.toFixed(4)),
+        prob: curProb,
+        p1: p1Out.p1,
+        p2: null,
+        pass2Applied: false,
+        pass2Reason: "待同页窗口校验",
+        canPass2: true,
         isAi,
         isStrictAi,
         needsSubtitleReview,
-        source: anchor.label === 0 ? "human_high_level" : useSub ? "hybrid_stage2_sub" : "hybrid_stage1",
+        source: anchor.label === 0 ? "human_high_level" : subRes.usedSub ? "v1_pass1_sub" : "v1_pass1",
         matchedRule: anchor.label === 0 ? anchor.matchedRule : "",
         cleanContent,
         maskedContent,
-        deltaStruct: Number(deltaStruct.toFixed(4)),
-        deltaContent: Number(deltaContent.toFixed(4)),
+        effLen,
+        likeCount,
+        ws,
+        wcCollapsed,
+        chSet,
+        uMaxWcBand: 0,
+        rBandSimXP1: 0,
+        gLikeSupBand: 0,
+        windowTotal: 0,
+        windowValidLong: 0,
+        ngramScore: Number(p1Out.ngramScore.toFixed(4)),
+        ngramHits: p1Out.ngramHits,
         sRhetoric,
         sPunct,
         sMeta: Number(sMeta.toFixed(4)),
-        sSubGlobal: Number(sSubGlobal.toFixed(4)),
-        sSpread: Number(sSpread.toFixed(4)),
-        hasSubtitle: useSub,
-        autoLearnedEntry,
+        sSubGlobal: Number(subRes.sSubGlobal.toFixed(4)),
+        sSpread: Number(subRes.sSpread.toFixed(4)),
+        hasSubtitle: subRes.usedSub,
       };
+    }
+
+    scorePass2Window(windowItems) {
+      const items = Array.isArray(windowItems) ? windowItems : [];
+      const nTotal = items.length;
+      const p1Th = this.getEffectiveThresholds(false);
+      const p2Th = this.getEffectiveThresholds(true);
+      const p2Cfg = this.p2;
+
+      const makeFallback = (reason, validCount = 0) =>
+        items.map((it) => {
+          const p1Val = Number(it.p1 !== undefined ? it.p1 : it.prob || 0);
+          return {
+            rpid: it.rpid,
+            p1: p1Val,
+            p2: null,
+            prob: p1Val,
+            pass2Applied: false,
+            pass2Reason: reason,
+            isAi: p1Val >= p1Th.tau_opt,
+            isStrictAi: p1Val >= p1Th.tau_strict,
+            clusterFeats: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            uMaxWcBand: 0,
+            rBandSimXP1: 0,
+            gLikeSupBand: 0,
+            windowTotal: nTotal,
+            windowValidLong: validCount,
+          };
+        });
+
+      if (!p2Cfg || !p2Cfg.enabled || !this.pass2RuntimeEnabled) {
+        return makeFallback("已关闭聚合复判", 0);
+      }
+      if (nTotal < p2Cfg.minPoolTotal) {
+        return makeFallback(`窗口<${p2Cfg.minPoolTotal}条 (${nTotal})`, 0);
+      }
+
+      const validIdx = [];
+      for (let i = 0; i < nTotal; i++) {
+        const it = items[i];
+        if (
+          it &&
+          Number(it.effLen || 0) >= p2Cfg.minCommentLen &&
+          it.ws &&
+          it.wcCollapsed &&
+          it.chSet
+        ) {
+          validIdx.push(i);
+        }
+      }
+      const mValid = validIdx.length;
+      if (mValid < p2Cfg.minValidLong) {
+        return makeFallback(`长评<${p2Cfg.minValidLong}条 (${mValid}/${nTotal})`, mValid);
+      }
+
+      const results = makeFallback(`短评<${p2Cfg.minCommentLen}字`, mValid);
+
+      // Symmetric dot matrices over valid long comments only (m <= 30 => <= 435 pairs)
+      const simWc = new Float64Array(mValid * mValid);
+      const simWs = new Float64Array(mValid * mValid);
+      for (let a = 0; a < mValid; a++) {
+        const itA = items[validIdx[a]];
+        simWc[a * mValid + a] = 1.0;
+        simWs[a * mValid + a] = 1.0;
+        for (let b = a + 1; b < mValid; b++) {
+          const itB = items[validIdx[b]];
+          const sw = this._dot(itA.wcCollapsed, itB.wcCollapsed);
+          const ss = this._dot(itA.ws, itB.ws);
+          simWc[a * mValid + b] = sw;
+          simWc[b * mValid + a] = sw;
+          simWs[a * mValid + b] = ss;
+          simWs[b * mValid + a] = ss;
+        }
+      }
+
+      const cjMaxEx = p2Cfg.jaccardMaxExclude;
+      const cjLo = p2Cfg.jaccardBandMin;
+      const cjHi = p2Cfg.jaccardBandMax;
+      const cntSimTh = p2Cfg.cntSimThresh;
+      const hiAncP1 = p2Cfg.hiAnchorP1;
+      const hiSumSim = p2Cfg.hiSumSim;
+      const likeInfSim = p2Cfg.likeInfSim;
+      const likeDecay = p2Cfg.likeAdvDecay;
+      const shortMax = p2Cfg.shortParaMaxLen;
+      const logitEps = p2Cfg.logitClip;
+      const scalerMean = p2Cfg.scalerMean;
+      const scalerStd = p2Cfg.scalerStd;
+      const weights = p2Cfg.weights;
+      const metaBias = p2Cfg.bias;
+
+      for (let a = 0; a < mValid; a++) {
+        const origA = validIdx[a];
+        const itA = items[origA];
+        if (itA.canPass2 === false) {
+          results[origA].pass2Reason = itA.pass2Reason || "规则短路";
+          continue;
+        }
+
+        const sa = itA.chSet;
+        const saSize = sa.size;
+        let maxWcF = 0.0;
+        let maxWcBand = 0.0;
+        let top1Band = -Infinity;
+        let top2Band = -Infinity;
+        let bandCount = 0;
+        let maxDualBand = 0.0;
+        let cntParaBand = 0;
+        let rMaxF = 0.0;
+        let rMaxBand = 0.0;
+        let rHiAnchor = 0.0;
+        let rHiSum = 0.0;
+        let bestParaLike = -1.0;
+        let bestParaSim = 0.0;
+
+        for (let b = 0; b < mValid; b++) {
+          if (b === a) continue;
+          const itB = items[validIdx[b]];
+          const sb = itB.chSet;
+          const sbSize = sb.size;
+          let inter = 0;
+          if (saSize <= sbSize) {
+            for (const ch of sa) {
+              if (sb.has(ch)) inter += 1;
+            }
+          } else {
+            for (const ch of sb) {
+              if (sa.has(ch)) inter += 1;
+            }
+          }
+          const unionN = saSize + sbSize - inter;
+          const cj = unionN > 0 ? inter / unionN : 0.0;
+          if (cj >= cjMaxEx) continue;
+
+          const swVal = simWc[a * mValid + b];
+          const ssVal = simWs[a * mValid + b];
+          const pj = Number(itB.p1 !== undefined ? itB.p1 : itB.prob || 0);
+
+          if (swVal > maxWcF) maxWcF = swVal;
+          const rpF = Math.max(0.0, swVal) * pj;
+          if (rpF > rMaxF) rMaxF = rpF;
+          if (swVal >= hiSumSim) rHiSum += pj;
+
+          if (cj >= cjLo && cj <= cjHi) {
+            if (swVal > maxWcBand) {
+              maxWcBand = swVal;
+              bestParaLike = Math.max(0.0, Number(itB.likeCount || 0));
+              bestParaSim = swVal;
+            }
+            bandCount += 1;
+            if (swVal >= top1Band) {
+              top2Band = top1Band;
+              top1Band = swVal;
+            } else if (swVal > top2Band) {
+              top2Band = swVal;
+            }
+            const du = 0.5 * (swVal + ssVal);
+            if (du > maxDualBand) maxDualBand = du;
+            if (swVal >= cntSimTh) cntParaBand += 1;
+            if (rpF > rMaxBand) rMaxBand = rpF;
+            if (pj >= hiAncP1 && swVal > rHiAnchor) rHiAnchor = swVal;
+          }
+        }
+
+        const top2WcBand =
+          bandCount >= 2 ? 0.5 * (top1Band + top2Band) : bandCount === 1 ? top1Band : 0.0;
+
+        const likeI = Math.max(0.0, Number(itA.likeCount || 0));
+        let gLikeInf = 0.0;
+        if (bestParaLike >= 0.0 && bestParaSim >= likeInfSim) {
+          gLikeInf = Math.max(0.0, Math.log1p(bestParaLike) - Math.log1p(likeI));
+        }
+
+        let gLikeSup = 0.0;
+        if (bestParaLike >= 0.0) {
+          const likeAdv = Math.max(0.0, Math.log1p(likeI) - Math.log1p(bestParaLike));
+          gLikeSup = Math.max(0.0, maxWcBand) * Math.exp(-likeDecay * likeAdv);
+        }
+
+        const gShort = Number(itA.effLen || 0) <= shortMax ? Math.max(0.0, maxWcBand) : 0.0;
+
+        const cFeats = [
+          Math.max(0.0, maxWcF),
+          Math.max(0.0, maxWcBand),
+          Math.max(0.0, top2WcBand),
+          Math.max(0.0, maxDualBand),
+          Math.log1p(cntParaBand),
+          rMaxF,
+          rMaxBand,
+          Math.max(0.0, rHiAnchor),
+          Math.log1p(rHiSum),
+          gLikeInf,
+          gLikeSup,
+          gShort,
+        ];
+
+        const p1Val = Number(itA.p1 !== undefined ? itA.p1 : itA.prob || 0);
+        const p1Clamped = Math.max(logitEps, Math.min(1.0 - logitEps, p1Val));
+        const logitP1 = Math.log(p1Clamped / (1.0 - p1Clamped));
+
+        let zDot = metaBias;
+        const sd0 = Math.abs(scalerStd[0]) >= 1e-9 ? scalerStd[0] : 1.0;
+        zDot += weights[0] * ((logitP1 - scalerMean[0]) / sd0);
+        for (let k = 0; k < 12; k++) {
+          const sdK = Math.abs(scalerStd[k + 1]) >= 1e-9 ? scalerStd[k + 1] : 1.0;
+          zDot += weights[k + 1] * ((cFeats[k] - scalerMean[k + 1]) / sdK);
+        }
+
+        const p2Val = sigmoidClipped(zDot);
+        results[origA] = {
+          rpid: itA.rpid,
+          p1: p1Val,
+          p2: p2Val,
+          prob: p2Val,
+          pass2Applied: true,
+          pass2Reason: "同页群聚已校准",
+          isAi: p2Val >= p2Th.tau_opt,
+          isStrictAi: p2Val >= p2Th.tau_strict,
+          clusterFeats: cFeats,
+          uMaxWcBand: cFeats[1],
+          rBandSimXP1: cFeats[6],
+          gLikeSupBand: cFeats[10],
+          windowTotal: nTotal,
+          windowValidLong: mValid,
+        };
+      }
+
+      return results;
     }
   }
 
@@ -2030,6 +2486,168 @@
   }
 
   // ============================================================================
+  // 5.5 Pure Request / Route Meta Helpers (Exported for Node.js Unit Tests)
+  // ============================================================================
+  function parseMainReplyRequestMeta(urlStr, data, origin = "https://www.bilibili.com") {
+    let mode = "";
+    let isFirstPage = false;
+    let hasPaginationHint = false;
+    try {
+      const u = new URL(urlStr, origin);
+      mode = u.searchParams.get("mode") || "";
+      const nextParam = u.searchParams.get("next");
+      const pagStr = u.searchParams.get("pagination_str");
+      if (pagStr !== null) {
+        hasPaginationHint = true;
+        try {
+          const parsedPag = JSON.parse(pagStr);
+          isFirstPage = !parsedPag || !parsedPag.offset;
+        } catch (_) {
+          isFirstPage = false;
+        }
+      } else if (nextParam !== null) {
+        hasPaginationHint = true;
+        isFirstPage = nextParam === "0";
+      } else {
+        isFirstPage = true;
+      }
+    } catch (_) {}
+    if (!mode && data && data.cursor && data.cursor.mode !== undefined) {
+      mode = String(data.cursor.mode);
+    }
+    // Bilibili's WBI `wbi/main` returns `cursor.is_begin: true` even on page 2+ and empty `is_end: true` tails.
+    // Only fall back to `cursor.is_begin` when the request URL carries no pagination parameter at all.
+    if (!hasPaginationHint && data && data.cursor && data.cursor.is_begin) {
+      isFirstPage = true;
+    }
+    const hasReplies = Boolean(
+      data &&
+        ((data.top && data.top.upper) ||
+          (Array.isArray(data.top_replies) && data.top_replies.length > 0) ||
+          (Array.isArray(data.replies) && data.replies.length > 0))
+    );
+    return { mode: mode || "3", isFirstPage, hasReplies };
+  }
+
+  function resolveVideoMetaFromSources({
+    pathname = "",
+    documentTitle = "",
+    initialState = null,
+    domMeta = null,
+    fallbackAid = 0,
+  }) {
+    const init = initialState || {};
+    const vd = init.videoData || {};
+    const bvidMatch = /\/video\/(BV[0-9A-Za-z]+)/i.exec(pathname || "");
+    const urlBvid = bvidMatch ? bvidMatch[1] : "";
+    const initBvid = String(vd.bvid || "");
+    const initMatchesUrl = Boolean(
+      initBvid && (!urlBvid || initBvid.toLowerCase() === urlBvid.toLowerCase())
+    );
+    const dom = domMeta || {};
+    const cleanDocTitle = String(documentTitle || "")
+      .replace(/[_-]哔哩哔哩.*$/, "")
+      .trim();
+
+    if (initMatchesUrl) {
+      const title = String(vd.title || dom.title || cleanDocTitle || "").trim();
+      const desc = String(vd.desc || dom.desc || "");
+      const tags =
+        Array.isArray(init.tags) && init.tags.length > 0
+          ? init.tags.map((t) => t && t.tag_name).filter(Boolean)
+          : Array.isArray(dom.tags)
+          ? dom.tags.filter(Boolean)
+          : [];
+      return {
+        bvid: initBvid,
+        aid: Number(vd.aid || init.aid || fallbackAid || 0),
+        cid: Number(vd.cid || (vd.pages && vd.pages[0] && vd.pages[0].cid) || 0),
+        title,
+        desc,
+        tags,
+      };
+    }
+
+    // SPA-navigated page where SSR __INITIAL_STATE__ still points to the previous video
+    const title = String(dom.title || cleanDocTitle || "").trim();
+    const desc = String(dom.desc || "");
+    const tags = Array.isArray(dom.tags) ? dom.tags.filter(Boolean) : [];
+    return {
+      bvid: urlBvid,
+      aid: Number(fallbackAid || 0),
+      cid: 0,
+      title,
+      desc,
+      tags,
+    };
+  }
+
+  function parseOpaqueColorLuminance(colorStr) {
+    if (!colorStr || typeof colorStr !== "string") return null;
+    const s = colorStr.trim().toLowerCase();
+    if (!s || s === "transparent" || s === "none") return null;
+    const m = /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/.exec(
+      s
+    );
+    if (!m) return null;
+    let alpha = 1;
+    if (m[4] !== undefined) {
+      alpha = m[4].endsWith("%") ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+    }
+    if (!Number.isFinite(alpha) || alpha <= 0.05) return null;
+    const r = Number(m[1]);
+    const g = Number(m[2]);
+    const b = Number(m[3]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+  }
+
+  function detectDarkThemeFromEnv({
+    htmlClasses = [],
+    htmlAttrs = {},
+    bodyClasses = [],
+    bodyAttrs = {},
+    commentBgColor = "",
+    bodyBgColor = "",
+    htmlBgColor = "",
+  } = {}) {
+    const getAttr = (k) => {
+      const hv = htmlAttrs && htmlAttrs[k] !== undefined ? String(htmlAttrs[k]).toLowerCase().trim() : "";
+      if (hv) return hv;
+      const bv = bodyAttrs && bodyAttrs[k] !== undefined ? String(bodyAttrs[k]).toLowerCase().trim() : "";
+      return bv;
+    };
+
+    // Dark-mode extensions (e.g. Dark Reader) take highest priority
+    const darkReaderScheme = getAttr("data-darkreader-scheme");
+    if (darkReaderScheme === "dark") return true;
+    if (darkReaderScheme === "light") return false;
+
+    const darkClasses = new Set(["night-mode", "dark", "dark-theme", "bili-dark", "bewly-dark", "darkreader"]);
+    const allClasses = [...(htmlClasses || []), ...(bodyClasses || [])].map((c) => String(c || "").toLowerCase());
+    if (allClasses.some((c) => darkClasses.has(c))) return true;
+
+    const dataDark = getAttr("data-dark");
+    if (dataDark === "true" || dataDark === "1") return true;
+    if (dataDark === "false" || dataDark === "0") return false;
+
+    const dataTheme = getAttr("data-theme") || getAttr("data-color-scheme");
+    if (dataTheme === "dark" || dataTheme === "night") return true;
+    if (dataTheme === "light" || dataTheme === "day") return false;
+
+    // Inspect actual page background luminance (comment host -> body -> html).
+    // Strictly follows Bilibili page appearance and never lets OS prefers-color-scheme
+    // turn controls dark on a light page.
+    for (const bg of [commentBgColor, bodyBgColor, htmlBgColor]) {
+      const lum = parseOpaqueColorLuminance(bg);
+      if (lum !== null) {
+        return lum < 128;
+      }
+    }
+    return false;
+  }
+
+  // ============================================================================
   // 6. Browser Runtime Controller (API Hook + Lazy Subtitle + Shadow DOM UI)
   // ============================================================================
   function initBrowserRuntime() {
@@ -2042,25 +2660,32 @@
     const idb = new WhaleIDBStore();
 
     const state = {
-      updateMode: "manual_only", // default: manual only
-      visualMode: "tiered",      // 'tiered' | 'badge_only' | 'hide_all'
-      debugMode: false,          // default: clean UI without internal metrics/buttons
+      edgeTier: DEFAULT_EDGE_TIER, // 'standard' | 'compact_1k'
+      pass2Enabled: true,          // enable co-page clustering re-scoring (K=30)
+      visualMode: "tiered",        // 'tiered' | 'badge_only' | 'hide_all'
+      debugMode: false,            // default: clean UI without internal metrics/buttons
+      customThresholds: null,      // { tau_opt, tau_strict } | null (model calibrated defaults)
       rulesUrl: "",
       modelRepo: "",
       datasetRepo: "",
       jiebaWasmUrl: "",
       assets: {
         rules: { ready: true, status: "内置默认", detail: "", updatedAt: 0 },
-        jieba: { ready: false, status: "RMM 回退", detail: "", updatedAt: 0 },
+        jieba: { ready: false, status: "内置回退", detail: "", updatedAt: 0 },
         model: { ready: false, status: "初始化中", detail: "", updatedAt: 0 },
-        pool: { ready: false, status: "初始化中", detail: "", updatedAt: 0 },
+        classifier: { ready: false, status: "初始化中", detail: "", updatedAt: 0 },
       },
       stagedLocal: {},
       syncingAssets: false,
+      syncToken: 0,
+      syncAbortController: null,
       commentMetaMap: new Map(), // rpid -> commentMeta
       scoreMap: new Map(),       // rpid -> scoreBreakdown
+      activeViewRpids: new Set(), // rpids in current sort view (for accurate stats)
       textLookupMap: new Map(),  // normalized(uname+clean) -> rpid
       videoCtxByBvid: new Map(), // bvid -> videoCtx
+      windowPoolByVideo: new Map(), // videoKey -> { sortMode, orderedRpids, rpidSet, dirtyWindows }
+      pass2Timer: null,
       subtitleFetching: new Set(),
       subtitleFetched: new Set(),
       grayQueueByBvid: new Map(), // bvid -> Set<rpid>
@@ -2073,9 +2698,24 @@
       panelOpen: false,
       lastUrl: typeof location !== "undefined" ? location.href : "",
       currentVideoKey: "",
-      fabBottom: 84,
+      currentVideoAid: 0,
+      widgetPos: null, // { x, y } top-left viewport coordinates
       pageStats: { scanned: 0, suspected: 0, collapsed: 0 },
     };
+
+    function getDatasetFilename(tier = state.edgeTier) {
+      return tier === "compact_1k" ? "metadata_compact_1k.json" : "metadata.json";
+    }
+
+    function formatClassifierDetail(meta, sizeBytes = 0) {
+      const tierTag = meta.edge_tier === "compact_1k" ? "轻量版" : "标准版";
+      const vocabCnt = (meta.pass1_linear && Array.isArray(meta.pass1_linear.vocab))
+        ? meta.pass1_linear.vocab.length
+        : 0;
+      const ver = meta.version || DEFAULT_DATASET_VERSION;
+      const sz = sizeBytes > 0 ? ` · ${formatSize(sizeBytes)}` : "";
+      return `${tierTag} ${vocabCnt}词 (${ver})${sz}`;
+    }
 
     function saveSetting(key, val) {
       try {
@@ -2103,62 +2743,135 @@
       );
     }
 
-    function downloadResource(url, responseType = "arraybuffer") {
+    function downloadResource(url, responseType = "arraybuffer", options = {}) {
+      const timeoutMs =
+        Number(options.timeoutMs) > 0
+          ? Number(options.timeoutMs)
+          : responseType === "json" || responseType === "text"
+          ? 15000
+          : 30000;
+      const signal = options.signal || null;
+
       return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) {
+          reject(new Error("请求已中止"));
+          return;
+        }
+        let settled = false;
+        let gmReq = null;
+        let fetchCtrl = null;
+        let timer = null;
+
+        const cleanup = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (signal && onSignalAbort) {
+            try {
+              signal.removeEventListener("abort", onSignalAbort);
+            } catch (_) {}
+          }
+        };
+        const safeResolve = (val) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(val);
+        };
+        const safeReject = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err || "请求失败")));
+        };
+        const abortActive = () => {
+          try {
+            if (gmReq && typeof gmReq.abort === "function") gmReq.abort();
+          } catch (_) {}
+          try {
+            if (fetchCtrl) fetchCtrl.abort();
+          } catch (_) {}
+        };
+        const onSignalAbort = () => {
+          abortActive();
+          safeReject(new Error("请求已中止"));
+        };
+        if (signal) {
+          signal.addEventListener("abort", onSignalAbort, { once: true });
+        }
+
+        // JS-side hard watchdog so blocked @connect or hanging GM_xmlhttpRequest can never deadlock sync
+        timer = setTimeout(() => {
+          abortActive();
+          safeReject(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`));
+        }, timeoutMs);
+
         if (typeof GM_xmlhttpRequest === "function") {
-          GM_xmlhttpRequest({
-            method: "GET",
-            url,
-            responseType: responseType === "json" ? "text" : responseType,
-            timeout: 45000,
-            onload: (resp) => {
-              if (resp.status >= 200 && resp.status < 300) {
-                if (responseType === "json") {
-                  try {
-                    resolve(JSON.parse(resp.responseText || resp.response || "{}"));
-                  } catch (e) {
-                    reject(new Error(`Invalid JSON from ${url}: ${e.message}`));
+          try {
+            gmReq = GM_xmlhttpRequest({
+              method: "GET",
+              url,
+              responseType: responseType === "json" ? "text" : responseType,
+              timeout: timeoutMs,
+              onload: (resp) => {
+                if (resp.status >= 200 && resp.status < 300) {
+                  if (responseType === "json") {
+                    try {
+                      safeResolve(JSON.parse(resp.responseText || resp.response || "{}"));
+                    } catch (e) {
+                      safeReject(new Error(`Invalid JSON from ${url}: ${e.message}`));
+                    }
+                  } else if (resp.response) {
+                    safeResolve(resp.response);
+                  } else {
+                    safeReject(new Error(`Empty response from ${url}`));
                   }
-                } else if (resp.response) {
-                  resolve(resp.response);
                 } else {
-                  reject(new Error(`Empty response from ${url}`));
+                  const detail = resp.statusText ? ` ${resp.statusText}` : "";
+                  safeReject(new Error(`HTTP ${resp.status || 0}${detail}`));
                 }
-              } else {
-                const detail = resp.statusText ? ` ${resp.statusText}` : "";
-                reject(new Error(`HTTP ${resp.status || 0}${detail}`));
-              }
-            },
-            onerror: (err) => {
-              const msg =
-                (err instanceof Error && err.message) ||
-                (err && (err.error || err.statusText)) ||
-                "网络请求失败或跨域被拦截";
-              reject(new Error(String(msg)));
-            },
-            ontimeout: () => reject(new Error("请求超时 (45s)")),
-          });
+              },
+              onerror: (err) => {
+                const msg =
+                  (err instanceof Error && err.message) ||
+                  (err && (err.error || err.statusText)) ||
+                  "网络请求失败或跨域被拦截";
+                safeReject(new Error(String(msg)));
+              },
+              onabort: () => safeReject(new Error("请求已中止")),
+              ontimeout: () => safeReject(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`)),
+            });
+          } catch (syncErr) {
+            safeReject(syncErr);
+          }
         } else {
+          fetchCtrl = typeof AbortController === "function" ? new AbortController() : null;
           pageWindow
-            .fetch(url)
+            .fetch(url, fetchCtrl ? { signal: fetchCtrl.signal } : undefined)
             .then((r) => {
               if (!r.ok) return Promise.reject(new Error(`HTTP ${r.status}`));
               return responseType === "json" ? r.json() : responseType === "text" ? r.text() : r.arrayBuffer();
             })
-            .then(resolve)
-            .catch((err) => reject(err instanceof Error ? err : new Error(String(err || "fetch failed"))));
+            .then(safeResolve)
+            .catch((err) => safeReject(err instanceof Error ? err : new Error(String(err || "fetch failed"))));
         }
       });
     }
 
-    async function downloadWithMirrors(urls, responseType = "arraybuffer") {
+    async function downloadWithMirrors(urls, responseType = "arraybuffer", options = {}) {
       let lastErr = null;
+      const signal = options.signal || null;
       for (const u of urls) {
         if (!u) continue;
+        if (signal && signal.aborted) {
+          throw new Error("请求已中止");
+        }
         try {
-          return { data: await downloadResource(u, responseType), url: u };
+          return { data: await downloadResource(u, responseType, options), url: u };
         } catch (err) {
           lastErr = err;
+          if (signal && signal.aborted) throw err;
         }
       }
       throw lastErr || new Error("所有镜像源均请求失败");
@@ -2179,13 +2892,15 @@
       refreshPanelUI();
     }
 
-    async function syncRulesAsset(cached, forceRemote = false) {
+    async function syncRulesAsset(cached, forceRemote = false, signal = null) {
       const now = Date.now();
       const stale = !cached || !cached.rulesJson || now - (cached.checkedAt || 0) >= BG_CHECK_INTERVAL_MS;
       if (!forceRemote && !stale) return;
       state.assets.rules = { ...state.assets.rules, status: "检查更新中" };
+      refreshPanelUI();
       const urls = state.rulesUrl ? [state.rulesUrl] : DEFAULT_RULES_URLS;
-      const { data } = await downloadWithMirrors(urls, "json");
+      const { data } = await downloadWithMirrors(urls, "json", { signal });
+      if (signal && signal.aborted) return;
       engine.loadAnchorRules(data);
       const rawBytes = JSON.stringify(data).length;
       await idb.put("model_store", {
@@ -2205,12 +2920,13 @@
       applyReadyRefresh({ clearVideoCtx: false });
     }
 
-    async function syncJiebaWasmAsset(cached, forceRemote = false) {
+    async function syncJiebaWasmAsset(cached, forceRemote = false, signal = null) {
       if (engine.jiebaReady && JiebaWasmBridge.isReady() && !forceRemote) return;
       state.assets.jieba = { ...state.assets.jieba, status: "下载中..." };
       refreshPanelUI();
       const urls = state.jiebaWasmUrl ? [state.jiebaWasmUrl] : DEFAULT_JIEBA_WASM_URLS;
-      const { data: wasmBuf } = await downloadWithMirrors(urls, "arraybuffer");
+      const { data: wasmBuf } = await downloadWithMirrors(urls, "arraybuffer", { signal });
+      if (signal && signal.aborted) return;
       if (!wasmBuf || wasmBuf.byteLength < 100000) {
         throw new Error("jieba_rs_wasm_bg.wasm 体积异常");
       }
@@ -2233,16 +2949,17 @@
       applyReadyRefresh({ clearVideoCtx: false });
     }
 
-    async function syncBaseModelAsset(cached, forceRemote = false, overrideRepo = null) {
+    async function syncBaseModelAsset(cached, forceRemote = false, overrideRepo = null, signal = null) {
       const targetRepo = overrideRepo || state.modelRepo || DEFAULT_BASE_MODEL_REPO;
       const repoMatches = cached && cached.modelRepo === targetRepo && cached.tokenizerJson && cached.modelBuffer;
       if (repoMatches && engine.modelLoaded && !forceRemote) return;
-      state.assets.model = { ...state.assets.model, status: "拉取 F16 权重..." };
+      state.assets.model = { ...state.assets.model, status: "拉取词向量..." };
       refreshPanelUI();
       const [tokRes, binRes] = await Promise.all([
-        downloadWithMirrors(buildHfUrls(targetRepo, "tokenizer.json", false), "json"),
-        downloadWithMirrors(buildHfUrls(targetRepo, "model.safetensors", false), "arraybuffer"),
+        downloadWithMirrors(buildHfUrls(targetRepo, "tokenizer.json", false), "json", { signal }),
+        downloadWithMirrors(buildHfUrls(targetRepo, "model.safetensors", false), "arraybuffer", { signal }),
       ]);
+      if (signal && signal.aborted) return;
       const info = engine.loadBaseModelAssets({
         tokenizerJson: tokRes.data,
         modelSafetensors: binRes.data,
@@ -2266,50 +2983,61 @@
       applyReadyRefresh({ clearVideoCtx: true });
     }
 
-    async function syncPoolDatasetAsset(cached, forceRemote = false) {
+    async function syncDatasetAsset(cached, forceRemote = false, signal = null) {
       const targetRepo = state.datasetRepo || DEFAULT_DATASET_REPO;
+      const desiredTier = state.edgeTier || DEFAULT_EDGE_TIER;
+      const filename = getDatasetFilename(desiredTier);
       const now = Date.now();
-      const repoChanged = !cached || cached.datasetRepo !== targetRepo;
-      const stale = repoChanged || !cached.poolBuffer || now - (cached.checkedAt || 0) >= BG_CHECK_INTERVAL_MS;
-      if (!forceRemote && !stale && engine.dataLoaded) return;
-
-      state.assets.pool = { ...state.assets.pool, status: "检查特征库版本..." };
-      refreshPanelUI();
-      const metaRes = await downloadWithMirrors(buildHfUrls(targetRepo, "metadata.json", true), "json");
-      const newMeta = metaRes.data;
-      const versionUnchanged =
-        !forceRemote &&
-        !repoChanged &&
+      const validCachedV1 = Boolean(
         cached &&
-        cached.poolBuffer &&
-        cached.version === newMeta.version &&
-        cached.metadataJson &&
-        cached.metadataJson.pool_mode === newMeta.pool_mode;
+          cached.metadataJson &&
+          Number(cached.metadataJson.schema_version) === 1 &&
+          cached.metadataJson.pass1_linear
+      );
+      const repoChanged = !validCachedV1 || cached.datasetRepo !== targetRepo;
+      const tierChanged = !validCachedV1 || (cached.edgeTier || cached.metadataJson.edge_tier) !== desiredTier;
+      const stale =
+        repoChanged || tierChanged || now - (cached.checkedAt || 0) >= BG_CHECK_INTERVAL_MS;
+      if (!forceRemote && !stale && engine.dataLoaded && engine.edgeTier === desiredTier) return;
 
-      let poolBuf = cached ? cached.poolBuffer : null;
-      if (!versionUnchanged || !poolBuf) {
-        state.assets.pool = { ...state.assets.pool, status: "下载特征库..." };
-        refreshPanelUI();
-        const poolRes = await downloadWithMirrors(buildHfUrls(targetRepo, "pool.safetensors", true), "arraybuffer");
-        poolBuf = poolRes.data;
+      state.assets.classifier = { ...state.assets.classifier, status: `拉取 ${filename}...` };
+      refreshPanelUI();
+      const metaRes = await downloadWithMirrors(buildHfUrls(targetRepo, filename, true), "json", { signal });
+      if (signal && signal.aborted) return;
+      const newMeta = metaRes.data;
+      if (!newMeta || Number(newMeta.schema_version) !== 1 || !newMeta.pass1_linear) {
+        throw new Error(`远端 ${filename} 不是有效的 schema_version=1 分类模型资产`);
       }
 
-      engine.loadPoolDatasetAssets({ metadataJson: newMeta, poolSafetensors: poolBuf });
+      const rawBytes = JSON.stringify(newMeta).length;
+      const unchanged =
+        !forceRemote &&
+        !repoChanged &&
+        !tierChanged &&
+        validCachedV1 &&
+        cached.version === newMeta.version &&
+        cached.generatedAt === newMeta.generated_at &&
+        engine.dataLoaded;
+
+      if (!unchanged) {
+        engine.loadV1DatasetAssets({ metadataJson: newMeta });
+      }
       await idb.put("model_store", {
         key: "asset_pool_data",
         datasetRepo: targetRepo,
+        edgeTier: newMeta.edge_tier || desiredTier,
         metadataJson: newMeta,
-        poolBuffer: poolBuf,
-        version: newMeta.version || "v2",
+        version: newMeta.version || DEFAULT_DATASET_VERSION,
+        generatedAt: newMeta.generated_at || "",
         checkedAt: now,
         updatedAt: now,
-        sizeBytes: poolBuf.byteLength,
+        sizeBytes: rawBytes,
         source: targetRepo,
       });
-      state.assets.pool = {
+      state.assets.classifier = {
         ready: true,
         status: "已就绪",
-        detail: `${newMeta.pool_mode || "full_int8"} (${newMeta.version || "v2"}) · ${formatSize(poolBuf.byteLength)}`,
+        detail: formatClassifierDetail(newMeta, rawBytes),
         updatedAt: now,
       };
 
@@ -2317,46 +3045,93 @@
       if (!state.modelRepo && newMeta.base_model_repo) {
         const cachedModel = await idb.get("model_store", "asset_base_model");
         if (!cachedModel || cachedModel.modelRepo !== newMeta.base_model_repo) {
-          await syncBaseModelAsset(cachedModel, false, newMeta.base_model_repo);
+          await syncBaseModelAsset(cachedModel, false, newMeta.base_model_repo, signal);
         }
       }
       applyReadyRefresh({ clearVideoCtx: true });
     }
 
     async function syncAllAssets(forceRemote = false) {
-      if (state.syncingAssets) return;
+      if (state.syncingAssets) {
+        if (!forceRemote) return;
+        // User-triggered sync preempts any slow or hung background sync immediately
+        if (state.syncAbortController) {
+          try {
+            state.syncAbortController.abort();
+          } catch (_) {}
+        }
+      }
+      const myToken = ++state.syncToken;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      state.syncAbortController = controller;
+      const signal = controller ? controller.signal : null;
       state.syncingAssets = true;
       refreshPanelUI();
       try {
-        const [cachedRules, cachedJieba, cachedModel, cachedPool] = await Promise.all([
+        const [cachedRules, cachedJieba, cachedModel, cachedClassifier] = await Promise.all([
           idb.get("model_store", "asset_rules").catch(() => null),
           idb.get("model_store", "asset_jieba_wasm").catch(() => null),
           idb.get("model_store", "asset_base_model").catch(() => null),
           idb.get("model_store", "asset_pool_data").catch(() => null),
         ]);
+        if (myToken !== state.syncToken) return;
 
         const tasks = [
-          syncRulesAsset(cachedRules, forceRemote).catch((e) => {
+          syncRulesAsset(cachedRules, forceRemote, signal).catch((e) => {
+            if (myToken !== state.syncToken) return;
             console.warn("[BiliWhaleFilter] rules sync warning:", e);
-            if (!engine.rulesLoaded) state.assets.rules = { ready: true, status: "内置回退", detail: e.message, updatedAt: Date.now() };
+            const hasCached = Boolean(cachedRules && cachedRules.rulesJson);
+            state.assets.rules = {
+              ready: true,
+              status: hasCached ? "缓存就绪" : "内置回退",
+              detail: hasCached ? formatSize(cachedRules.sizeBytes || 0) : e.message,
+              updatedAt: hasCached ? cachedRules.updatedAt || 0 : Date.now(),
+            };
           }),
-          syncJiebaWasmAsset(cachedJieba, forceRemote).catch((e) => {
+          syncJiebaWasmAsset(cachedJieba, forceRemote, signal).catch((e) => {
+            if (myToken !== state.syncToken) return;
             console.warn("[BiliWhaleFilter] jieba-wasm sync warning:", e);
-            if (!engine.jiebaReady) state.assets.jieba = { ready: false, status: "RMM 回退", detail: e.message, updatedAt: Date.now() };
+            state.assets.jieba = engine.jiebaReady
+              ? {
+                  ready: true,
+                  status: "WASM 就绪",
+                  detail: cachedJieba ? formatSize(cachedJieba.sizeBytes || 0) : "",
+                  updatedAt: (cachedJieba && cachedJieba.updatedAt) || Date.now(),
+                }
+              : { ready: false, status: "内置回退", detail: e.message, updatedAt: Date.now() };
           }),
-          syncBaseModelAsset(cachedModel, forceRemote).catch((e) => {
+          syncBaseModelAsset(cachedModel, forceRemote, null, signal).catch((e) => {
+            if (myToken !== state.syncToken) return;
             console.warn("[BiliWhaleFilter] base model sync failed:", e);
-            if (!engine.modelLoaded) state.assets.model = { ready: false, status: "加载失败", detail: e.message, updatedAt: Date.now() };
+            state.assets.model = engine.modelLoaded
+              ? {
+                  ready: true,
+                  status: "缓存就绪",
+                  detail: cachedModel ? formatSize(cachedModel.sizeBytes || 0) : "",
+                  updatedAt: (cachedModel && cachedModel.updatedAt) || Date.now(),
+                }
+              : { ready: false, status: "加载失败", detail: e.message, updatedAt: Date.now() };
           }),
-          syncPoolDatasetAsset(cachedPool, forceRemote).catch((e) => {
-            console.warn("[BiliWhaleFilter] pool dataset sync failed:", e);
-            if (!engine.dataLoaded) state.assets.pool = { ready: false, status: "加载失败", detail: e.message, updatedAt: Date.now() };
+          syncDatasetAsset(cachedClassifier, forceRemote, signal).catch((e) => {
+            if (myToken !== state.syncToken) return;
+            console.warn("[BiliWhaleFilter] classifier sync failed:", e);
+            state.assets.classifier = engine.dataLoaded
+              ? {
+                  ready: true,
+                  status: "缓存就绪",
+                  detail: engine.meta ? formatClassifierDetail(engine.meta, (cachedClassifier && cachedClassifier.sizeBytes) || 0) : "",
+                  updatedAt: (cachedClassifier && cachedClassifier.updatedAt) || Date.now(),
+                }
+              : { ready: false, status: "加载失败", detail: e.message, updatedAt: Date.now() };
           }),
         ];
         await Promise.allSettled(tasks);
       } finally {
-        state.syncingAssets = false;
-        refreshPanelUI();
+        if (myToken === state.syncToken) {
+          state.syncingAssets = false;
+          state.syncAbortController = null;
+          refreshPanelUI();
+        }
       }
     }
 
@@ -2398,12 +3173,47 @@
         } else if (name === "model.safetensors") {
           state.stagedLocal.modelBuffer = await file.arrayBuffer();
           state.stagedLocal.modelName = file.name;
-        } else if (name === "metadata.json") {
-          state.stagedLocal.metadataJson = JSON.parse(await file.text());
-          state.stagedLocal.metadataName = file.name;
-        } else if (name === "pool.safetensors") {
-          state.stagedLocal.poolBuffer = await file.arrayBuffer();
-          state.stagedLocal.poolName = file.name;
+        } else if (name.endsWith(".json")) {
+          const parsed = JSON.parse(await file.text());
+          if (parsed && Number(parsed.schema_version) === 1 && parsed.pass1_linear) {
+            const meta = engine.loadV1DatasetAssets({ metadataJson: parsed });
+            const tier = meta.edge_tier === "compact_1k" ? "compact_1k" : DEFAULT_EDGE_TIER;
+            state.edgeTier = tier;
+            saveSetting("edgeTier", tier);
+            await idb.put("model_store", {
+              key: "asset_pool_data",
+              datasetRepo: state.datasetRepo || DEFAULT_DATASET_REPO,
+              edgeTier: tier,
+              metadataJson: meta,
+              version: meta.version || "local",
+              generatedAt: meta.generated_at || "",
+              checkedAt: Date.now(),
+              updatedAt: Date.now(),
+              sizeBytes: file.size,
+              source: `本地:${file.name}`,
+            });
+            state.assets.classifier = {
+              ready: true,
+              status: "本地就绪",
+              detail: formatClassifierDetail(meta, file.size),
+              updatedAt: Date.now(),
+            };
+            installed.push(file.name);
+          } else if (parsed && parsed.anchor_positive_rules) {
+            engine.loadAnchorRules(parsed);
+            await idb.put("model_store", {
+              key: "asset_rules",
+              rulesJson: parsed,
+              checkedAt: Date.now(),
+              updatedAt: Date.now(),
+              sizeBytes: file.size,
+              source: `本地:${file.name}`,
+            });
+            state.assets.rules = { ready: true, status: "已就绪", detail: `本地 ${formatSize(file.size)}`, updatedAt: Date.now() };
+            installed.push(file.name);
+          } else {
+            throw new Error(`不支持的 JSON 文件 ${file.name}（需要 schema_version=1 分类模型 JSON 或 anchor_rules.json）`);
+          }
         }
       }
 
@@ -2432,33 +3242,6 @@
         delete state.stagedLocal.modelBuffer;
       }
 
-      if (state.stagedLocal.metadataJson && state.stagedLocal.poolBuffer) {
-        const meta = engine.loadPoolDatasetAssets({
-          metadataJson: state.stagedLocal.metadataJson,
-          poolSafetensors: state.stagedLocal.poolBuffer,
-        });
-        await idb.put("model_store", {
-          key: "asset_pool_data",
-          datasetRepo: state.datasetRepo || DEFAULT_DATASET_REPO,
-          metadataJson: state.stagedLocal.metadataJson,
-          poolBuffer: state.stagedLocal.poolBuffer,
-          version: meta.version || "local",
-          checkedAt: Date.now(),
-          updatedAt: Date.now(),
-          sizeBytes: state.stagedLocal.poolBuffer.byteLength,
-          source: "本地文件",
-        });
-        state.assets.pool = {
-          ready: true,
-          status: "本地就绪",
-          detail: `${meta.pool_mode || "full_int8"} (${meta.version || "local"})`,
-          updatedAt: Date.now(),
-        };
-        installed.push("metadata.json+pool.safetensors");
-        delete state.stagedLocal.metadataJson;
-        delete state.stagedLocal.poolBuffer;
-      }
-
       applyReadyRefresh({ clearVideoCtx: true });
       return installed;
     }
@@ -2469,12 +3252,14 @@
       engine.dataLoaded = false;
       engine.loaded = false;
       engine.jiebaReady = false;
+      engine.p1 = null;
+      engine.p2 = null;
       engine.loadAnchorRules(EMBEDDED_ANCHOR_RULES);
       state.assets = {
         rules: { ready: true, status: "内置默认", detail: "已重置", updatedAt: 0 },
         jieba: { ready: false, status: "已清除", detail: "", updatedAt: 0 },
         model: { ready: false, status: "已清除", detail: "", updatedAt: 0 },
-        pool: { ready: false, status: "已清除", detail: "", updatedAt: 0 },
+        classifier: { ready: false, status: "已清除", detail: "", updatedAt: 0 },
       };
       state.videoCtxByBvid.clear();
       state.scoreMap.clear();
@@ -2489,37 +3274,64 @@
         const map = new Map(allSettings.map((x) => [x.key, x.val]));
         const readStr = (k, def = "") =>
           map.has(k) ? String(map.get(k) || "") : typeof GM_getValue === "function" ? String(GM_getValue(k, def) || "") : def;
-        state.updateMode = readStr("updateMode", "manual_only") || "manual_only";
+        const readBool = (k, def = false) =>
+          map.has(k) ? Boolean(map.get(k)) : typeof GM_getValue === "function" ? Boolean(GM_getValue(k, def)) : def;
+        const readObj = (k) => {
+          if (map.has(k)) return map.get(k);
+          if (typeof GM_getValue === "function") {
+            const raw = GM_getValue(k, null);
+            if (typeof raw === "string") {
+              try {
+                return JSON.parse(raw);
+              } catch (_) {
+                return null;
+              }
+            }
+            return raw;
+          }
+          return null;
+        };
+        const rawTier = readStr("edgeTier", DEFAULT_EDGE_TIER);
+        state.edgeTier = rawTier === "compact_1k" ? "compact_1k" : DEFAULT_EDGE_TIER;
+        state.pass2Enabled = readBool("pass2Enabled", true);
         state.visualMode = readStr("visualMode", "tiered") || "tiered";
         state.rulesUrl = readStr("rulesUrl", "");
         state.modelRepo = readStr("modelRepo", "");
         state.datasetRepo = readStr("datasetRepo", "");
         state.jiebaWasmUrl = readStr("jiebaWasmUrl", "");
-        const rawDebug = map.has("debugMode")
-          ? map.get("debugMode")
-          : typeof GM_getValue === "function"
-          ? GM_getValue("debugMode", false)
-          : false;
-        state.debugMode = Boolean(rawDebug);
-        const rawBottom = map.has("fabBottom")
-          ? Number(map.get("fabBottom"))
-          : typeof GM_getValue === "function"
-          ? Number(GM_getValue("fabBottom", 84))
-          : 84;
-        if (Number.isFinite(rawBottom) && rawBottom >= 20 && rawBottom <= 600) {
-          state.fabBottom = rawBottom;
+        state.debugMode = readBool("debugMode", false);
+
+        const savedTh = readObj("customThresholds");
+        if (
+          savedTh &&
+          Number.isFinite(Number(savedTh.tau_opt)) &&
+          Number.isFinite(Number(savedTh.tau_strict))
+        ) {
+          state.customThresholds = engine.setCustomThresholds(savedTh);
+        } else {
+          state.customThresholds = null;
+          engine.setCustomThresholds(null);
+        }
+
+        const savedPos = readObj("widgetPos");
+        if (
+          savedPos &&
+          Number.isFinite(Number(savedPos.x)) &&
+          Number.isFinite(Number(savedPos.y))
+        ) {
+          state.widgetPos = { x: Number(savedPos.x), y: Number(savedPos.y) };
         }
       } catch (_) {}
-      engine.updateMode = state.updateMode;
+      engine.pass2RuntimeEnabled = state.pass2Enabled;
 
       try {
         const entries = await idb.getAll("local_pool_store");
         engine.loadPersistedLocalEntries(entries);
       } catch (_) {}
 
-      // Step 1: Hydrate synchronously from IndexedDB caches
+      // Step 1: Hydrate synchronously from IndexedDB caches (discard incompatible legacy caches cleanly)
       try {
-        const [cachedRules, cachedJieba, cachedModel, cachedPool] = await Promise.all([
+        const [cachedRules, cachedJieba, cachedModel, cachedClassifier] = await Promise.all([
           idb.get("model_store", "asset_rules").catch(() => null),
           idb.get("model_store", "asset_jieba_wasm").catch(() => null),
           idb.get("model_store", "asset_base_model").catch(() => null),
@@ -2548,17 +3360,28 @@
           };
         }
         const desiredDatasetRepo = state.datasetRepo || DEFAULT_DATASET_REPO;
-        if (cachedPool && cachedPool.metadataJson && cachedPool.poolBuffer && cachedPool.datasetRepo === desiredDatasetRepo) {
-          const meta = engine.loadPoolDatasetAssets({
-            metadataJson: cachedPool.metadataJson,
-            poolSafetensors: cachedPool.poolBuffer,
-          });
-          state.assets.pool = {
-            ready: true,
-            status: "缓存就绪",
-            detail: `${meta.pool_mode || "full_int8"} (${meta.version || "v2"}) · ${formatSize(cachedPool.sizeBytes || 0)}`,
-            updatedAt: cachedPool.updatedAt || 0,
-          };
+        if (cachedClassifier) {
+          const cachedMeta = cachedClassifier.metadataJson;
+          const cachedVer = cachedMeta ? Number(cachedMeta.schema_version) : 0;
+          const cachedTier = cachedClassifier.edgeTier || (cachedMeta && cachedMeta.edge_tier) || "";
+          if (cachedVer !== 1 || !cachedMeta || !cachedMeta.pass1_linear) {
+            // Silently discard incompatible legacy cache and let syncAllAssets fetch schema_version=1
+            idb.delete("model_store", "asset_pool_data").catch(() => {});
+            state.assets.classifier = {
+              ready: false,
+              status: "正在更新模型...",
+              detail: "",
+              updatedAt: 0,
+            };
+          } else if (cachedClassifier.datasetRepo === desiredDatasetRepo && cachedTier === state.edgeTier) {
+            const meta = engine.loadV1DatasetAssets({ metadataJson: cachedMeta });
+            state.assets.classifier = {
+              ready: true,
+              status: "缓存就绪",
+              detail: formatClassifierDetail(meta, cachedClassifier.sizeBytes || 0),
+              updatedAt: cachedClassifier.updatedAt || 0,
+            };
+          }
         }
         if (cachedJieba && cachedJieba.wasmBuffer) {
           engine
@@ -2583,19 +3406,37 @@
       syncAllAssets(false).catch(() => {});
     }
 
+    function readLiveVideoDomMeta() {
+      if (typeof document === "undefined") return { title: "", desc: "", tags: [] };
+      const titleNode = document.querySelector(
+        "h1.video-title, .video-info-title-inner h1, .video-info-title, .video-title"
+      );
+      const descNode = document.querySelector(
+        ".desc-info-text, #v_desc .basic-desc-info, .video-desc-container .desc-info"
+      );
+      const tagNodes = document.querySelectorAll(
+        ".tag-link, .tag-txt, .video-tag-container a, .tag-panel .tag-link"
+      );
+      const tags = [];
+      for (const node of tagNodes) {
+        const t = String(node.textContent || "").trim();
+        if (t && !tags.includes(t)) tags.push(t);
+      }
+      return {
+        title: titleNode ? String(titleNode.textContent || "").trim() : "",
+        desc: descNode ? String(descNode.textContent || "").trim() : "",
+        tags,
+      };
+    }
+
     function getCurrentVideoMeta() {
-      const init = pageWindow.__INITIAL_STATE__ || {};
-      const vd = init.videoData || {};
-      const bvidMatch = /\/video\/(BV[0-9A-Za-z]+)/i.exec(location.pathname);
-      const bvid = vd.bvid || (bvidMatch ? bvidMatch[1] : "");
-      const aid = Number(vd.aid || init.aid || 0);
-      const cid = Number(vd.cid || (vd.pages && vd.pages[0] && vd.pages[0].cid) || 0);
-      const title = vd.title || document.title.replace(/_哔哩哔哩.*$/, "").trim();
-      const desc = vd.desc || "";
-      const tags = Array.isArray(init.tags)
-        ? init.tags.map((t) => t.tag_name).filter(Boolean)
-        : [];
-      return { bvid, aid, cid, title, desc, tags };
+      return resolveVideoMetaFromSources({
+        pathname: typeof location !== "undefined" ? location.pathname : "",
+        documentTitle: typeof document !== "undefined" ? document.title : "",
+        initialState: pageWindow.__INITIAL_STATE__ || {},
+        domMeta: readLiveVideoDomMeta(),
+        fallbackAid: state.currentVideoAid || 0,
+      });
     }
 
     function ensureVideoContext() {
@@ -2603,6 +3444,10 @@
       const meta = getCurrentVideoMeta();
       const key = meta.bvid || `aid_${meta.aid}` || "page_default";
       let ctx = state.videoCtxByBvid.get(key);
+      // Re-encode after SPA navigation once live DOM title settles
+      if (ctx && meta.title && meta.title !== ctx.title) {
+        ctx = null;
+      }
       if (!ctx) {
         ctx = engine.encodeVideoContext(meta, "");
         ctx.aid = meta.aid || ctx.aid;
@@ -2713,17 +3558,31 @@
       }
     }
 
-    function scoreOneComment(c) {
+    function getOrCreateWindowPool(videoKey) {
+      let wp = state.windowPoolByVideo.get(videoKey);
+      if (!wp) {
+        wp = {
+          sortMode: "",
+          orderedRpids: [],
+          rpidSet: new Set(),
+          dirtyWindows: new Set(),
+        };
+        state.windowPoolByVideo.set(videoKey, wp);
+      }
+      return wp;
+    }
+
+    function scoreOneComment(c, isTopLevel = null) {
       if (!engine.rulesLoaded && !engine.loaded) return null;
       const vInfo = engine.loaded ? ensureVideoContext() : null;
       const ctx = vInfo ? vInfo.ctx : null;
       const sb = engine.scoreComment(c, ctx);
       if (!sb) return null;
+      if (isTopLevel === false && sb.canPass2) {
+        sb.pass2Reason = "楼中楼（仅初筛）";
+      }
       state.scoreMap.set(c.rpid, sb);
 
-      if (sb.autoLearnedEntry) {
-        idb.put("local_pool_store", sb.autoLearnedEntry).catch(() => {});
-      }
       if (sb.needsSubtitleReview && vInfo && vInfo.meta.aid && vInfo.meta.cid) {
         let qSet = state.grayQueueByBvid.get(vInfo.key);
         if (!qSet) {
@@ -2736,10 +3595,87 @@
       return sb;
     }
 
+    function runPass2ForVideo(videoKey, forceAll = false) {
+      const key = videoKey || state.currentVideoKey;
+      if (!key) return;
+      const wp = state.windowPoolByVideo.get(key);
+      if (!wp || wp.orderedRpids.length === 0) return;
+      if (!engine.loaded || !engine.p1) return;
+
+      const winK = (engine.p2 && engine.p2.windowK) || 30;
+      const totalWins = Math.ceil(wp.orderedRpids.length / winK);
+      const targetWins = forceAll
+        ? Array.from({ length: totalWins }, (_, i) => i)
+        : Array.from(wp.dirtyWindows.values());
+      wp.dirtyWindows.clear();
+      if (targetWins.length === 0) return;
+
+      let changed = false;
+      for (const wIdx of targetWins) {
+        const start = wIdx * winK;
+        const end = Math.min(wp.orderedRpids.length, start + winK);
+        if (start >= end) continue;
+        const rpids = wp.orderedRpids.slice(start, end);
+        const windowItems = [];
+        for (const rpid of rpids) {
+          const sb = state.scoreMap.get(rpid);
+          if (sb) windowItems.push(sb);
+        }
+        if (windowItems.length === 0) continue;
+
+        const updates = engine.scorePass2Window(windowItems);
+        for (const u of updates) {
+          const cur = state.scoreMap.get(u.rpid);
+          if (!cur || !cur.canPass2) continue;
+          cur.p2 = u.p2;
+          cur.prob = u.prob;
+          cur.pass2Applied = u.pass2Applied;
+          cur.pass2Reason = u.pass2Reason;
+          cur.isAi = u.isAi;
+          cur.isStrictAi = u.isStrictAi;
+          cur.uMaxWcBand = u.uMaxWcBand;
+          cur.rBandSimXP1 = u.rBandSimXP1;
+          cur.gLikeSupBand = u.gLikeSupBand;
+          cur.windowTotal = u.windowTotal;
+          cur.windowValidLong = u.windowValidLong;
+          if (u.pass2Applied && cur.source === "v1_pass1") {
+            cur.source = "v1_pass2_copage";
+          } else if (!u.pass2Applied && cur.source === "v1_pass2_copage") {
+            cur.source = "v1_pass1";
+          }
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        refreshAllCommentsUI();
+      }
+    }
+
+    function schedulePass2WindowRescore(videoKey) {
+      if (state.pass2Timer) {
+        clearTimeout(state.pass2Timer);
+      }
+      state.pass2Timer = setTimeout(() => {
+        state.pass2Timer = null;
+        runPass2ForVideo(videoKey, false);
+      }, PASS2_DEBOUNCE_MS);
+    }
+
     function reScoreAllKnownComments() {
       if (!engine.rulesLoaded && !engine.loaded) return;
+      const wp = state.currentVideoKey ? state.windowPoolByVideo.get(state.currentVideoKey) : null;
       for (const c of state.commentMetaMap.values()) {
-        scoreOneComment(c);
+        const isTop =
+          typeof c.isTopLevel === "boolean"
+            ? c.isTopLevel
+            : wp
+            ? wp.rpidSet.has(c.rpid)
+            : null;
+        scoreOneComment(c, isTop);
+      }
+      if (engine.loaded && state.currentVideoKey) {
+        runPass2ForVideo(state.currentVideoKey, true);
       }
     }
 
@@ -2768,13 +3704,20 @@
         return;
       }
       if (nextKey !== state.currentVideoKey) {
+        if (state.pass2Timer) {
+          clearTimeout(state.pass2Timer);
+          state.pass2Timer = null;
+        }
         state.currentVideoKey = nextKey;
+        state.currentVideoAid = 0;
         state.lastUrl = curUrl;
         state.commentMetaMap.clear();
         state.scoreMap.clear();
+        state.activeViewRpids.clear();
         state.textLookupMap.clear();
         state.expandedRpids.clear();
         state.videoCtxByBvid.clear();
+        state.windowPoolByVideo.clear();
         state.grayQueueByBvid.clear();
         state.pageStats = { scanned: 0, suspected: 0, collapsed: 0 };
         refreshAllCommentsUI();
@@ -2783,51 +3726,81 @@
       }
     }
 
-    function ingestSingleReplyObj(item, fallbackBvid = "", fallbackAid = 0) {
+    function ingestSingleReplyObj(item, fallbackBvid = "", fallbackAid = 0, isTopLevel = false) {
       checkSpaNavigation();
       if (!item || !item.rpid) return null;
+      const itemAid = Number(item.oid || fallbackAid || 0);
+      if (itemAid > 0 && !state.currentVideoAid) {
+        state.currentVideoAid = itemAid;
+      }
       const vMeta = getCurrentVideoMeta();
       const bvid = fallbackBvid || vMeta.bvid;
       const member = item.member || {};
       const content = item.content || {};
       const rpid = Number(item.rpid);
+      const prevRec = state.commentMetaMap.get(rpid);
+      const resolvedIsTop = Boolean(isTopLevel || (prevRec && prevRec.isTopLevel));
       const rec = {
         rpid,
         bvid,
-        aid: Number(item.oid || fallbackAid || vMeta.aid || 0),
+        aid: Number(itemAid || vMeta.aid || 0),
         mid: Number(member.mid || item.mid || 0),
         uname: String(member.uname || ""),
         userLevel: Number((member.level_info && member.level_info.current_level) || 0),
         likeCount: Number(item.like || 0),
         ctime: Number(item.ctime || 0),
         rawContent: String(content.message || ""),
+        isTopLevel: resolvedIsTop,
       };
       state.commentMetaMap.set(rpid, rec);
+      state.activeViewRpids.add(rpid);
       const fpKey = `${rec.uname}::${rec.rawContent.slice(0, 48).replace(/\s+/g, "")}`;
       state.textLookupMap.set(fpKey, rpid);
 
       if (engine.rulesLoaded || engine.loaded) {
-        scoreOneComment(rec);
+        scoreOneComment(rec, resolvedIsTop);
       }
 
+      if (resolvedIsTop) {
+        const videoKey = state.currentVideoKey || bvid || `aid_${rec.aid}`;
+        const wp = getOrCreateWindowPool(videoKey);
+        const winK = (engine.p2 && engine.p2.windowK) || 30;
+        if (!wp.rpidSet.has(rpid)) {
+          const seqIdx = wp.orderedRpids.length;
+          wp.rpidSet.add(rpid);
+          wp.orderedRpids.push(rpid);
+          wp.dirtyWindows.add(Math.floor(seqIdx / winK));
+        } else {
+          const existingIdx = wp.orderedRpids.indexOf(rpid);
+          if (existingIdx !== -1) {
+            wp.dirtyWindows.add(Math.floor(existingIdx / winK));
+          }
+        }
+      }
+
+      // Preview sub-replies inside a main reply are scored via Pass-1 only (never mixed into K=30 main window)
       if (Array.isArray(item.replies) && item.replies.length > 0) {
-        ingestReplyList(item.replies, bvid, rec.aid);
+        ingestReplyList(item.replies, bvid, rec.aid, false);
       }
       return rec;
     }
 
-    function ingestReplyList(replies, fallbackBvid = "", fallbackAid = 0) {
+    function ingestReplyList(replies, fallbackBvid = "", fallbackAid = 0, isTopLevel = false) {
       if (!Array.isArray(replies)) return;
       for (const item of replies) {
-        ingestSingleReplyObj(item, fallbackBvid, fallbackAid);
+        ingestSingleReplyObj(item, fallbackBvid, fallbackAid, isTopLevel);
       }
+    }
+
+    function isMainReplyApiUrl(urlStr) {
+      if (!urlStr) return false;
+      return urlStr.includes("/x/v2/reply/wbi/main") || urlStr.includes("/x/v2/reply/main");
     }
 
     function isReplyApiUrl(urlStr) {
       if (!urlStr) return false;
       return (
-        urlStr.includes("/x/v2/reply/wbi/main") ||
-        urlStr.includes("/x/v2/reply/main") ||
+        isMainReplyApiUrl(urlStr) ||
         urlStr.includes("/x/v2/reply/wbi/reply") ||
         urlStr.includes("/x/v2/reply/reply") ||
         urlStr.includes("/x/v2/reply/dialog/cursor") ||
@@ -2837,12 +3810,46 @@
 
     function handleInterceptedApiPayload(urlStr, jsonData) {
       if (!jsonData || jsonData.code !== 0 || !jsonData.data) return;
+      checkSpaNavigation();
       const d = jsonData.data;
       const vMeta = getCurrentVideoMeta();
-      if (Array.isArray(d.replies)) ingestReplyList(d.replies, vMeta.bvid, vMeta.aid);
-      if (Array.isArray(d.top_replies)) ingestReplyList(d.top_replies, vMeta.bvid, vMeta.aid);
-      if (d.top && d.top.upper) ingestReplyList([d.top.upper], vMeta.bvid, vMeta.aid);
-      if (d.root) ingestReplyList([d.root], vMeta.bvid, vMeta.aid);
+      const isMain = isMainReplyApiUrl(urlStr);
+
+      if (isMain) {
+        const videoKey = state.currentVideoKey || vMeta.bvid || `aid_${vMeta.aid}`;
+        const origin = typeof location !== "undefined" ? location.origin : "https://www.bilibili.com";
+        const { mode, isFirstPage, hasReplies } = parseMainReplyRequestMeta(urlStr, d, origin);
+        const wp = getOrCreateWindowPool(videoKey);
+        const switchedSort = Boolean(wp.sortMode && wp.sortMode !== mode);
+        // Only reset on a genuine page-1 reload that carries replies (never wipe on empty `is_end: true` tails)
+        const reloadedPage1 = Boolean(isFirstPage && hasReplies && wp.orderedRpids.length > 0);
+        if (switchedSort || reloadedPage1) {
+          const prevRpids = wp.orderedRpids;
+          wp.orderedRpids = [];
+          wp.rpidSet.clear();
+          wp.dirtyWindows.clear();
+          if (switchedSort) {
+            state.activeViewRpids.clear();
+          }
+          for (const oldRpid of prevRpids) {
+            const oldMeta = state.commentMetaMap.get(oldRpid);
+            if (oldMeta && (engine.rulesLoaded || engine.loaded)) {
+              scoreOneComment(oldMeta, true);
+            }
+          }
+        }
+        wp.sortMode = mode;
+
+        if (d.top && d.top.upper) ingestReplyList([d.top.upper], vMeta.bvid, vMeta.aid, true);
+        if (Array.isArray(d.top_replies)) ingestReplyList(d.top_replies, vMeta.bvid, vMeta.aid, true);
+        if (Array.isArray(d.replies)) ingestReplyList(d.replies, vMeta.bvid, vMeta.aid, true);
+        if (hasReplies) {
+          schedulePass2WindowRescore(videoKey);
+        }
+      } else {
+        if (Array.isArray(d.replies)) ingestReplyList(d.replies, vMeta.bvid, vMeta.aid, false);
+        if (d.root) ingestReplyList([d.root], vMeta.bvid, vMeta.aid, false);
+      }
       setTimeout(refreshAllCommentsUI, 60);
     }
 
@@ -2899,77 +3906,139 @@
         align-items: center;
         gap: 4px;
         margin-left: 6px;
-        padding: 1px 7px;
-        border-radius: 999px;
+        padding: 1px 8px;
+        border-radius: 8px;
         font-size: 11px;
         font-weight: 600;
         line-height: 18px;
+        letter-spacing: 0.1px;
         vertical-align: middle;
         cursor: help;
         user-select: none;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      .bwf-badge-confirmed {
+        background: #ffdad6;
+        color: #93000a;
+        border: 1px solid rgba(186, 26, 26, 0.25);
       }
       .bwf-badge-strict {
-        background: rgba(239, 68, 68, 0.14);
-        color: #dc2626;
-        border: 1px solid rgba(239, 68, 68, 0.35);
+        background: #ffdad6;
+        color: #ba1a1a;
+        border: 1px solid rgba(186, 26, 26, 0.22);
       }
       .bwf-badge-suspected {
-        background: rgba(245, 158, 11, 0.14);
-        color: #d97706;
-        border: 1px solid rgba(245, 158, 11, 0.35);
+        background: #ffefd5;
+        color: #8a4b00;
+        border: 1px solid rgba(180, 83, 9, 0.22);
       }
       .bwf-badge-human {
-        background: rgba(16, 185, 129, 0.12);
-        color: #059669;
-        border: 1px solid rgba(16, 185, 129, 0.3);
+        background: #d1f5e5;
+        color: #005138;
+        border: 1px solid rgba(5, 150, 105, 0.22);
       }
       .bwf-badge-debug-human {
-        background: rgba(148, 163, 184, 0.14);
-        color: #64748b;
-        border: 1px solid rgba(148, 163, 184, 0.35);
+        background: rgba(114, 120, 126, 0.14);
+        color: #41484d;
+        border: 1px solid rgba(114, 120, 126, 0.26);
         font-weight: 500;
       }
       .bwf-collapse-bar {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
-        padding: 5px 10px;
-        margin: 4px 0;
-        border-radius: 6px;
-        background: rgba(239, 68, 68, 0.06);
-        border: 1px dashed rgba(239, 68, 68, 0.35);
-        color: #7f1d1d;
+        gap: 10px;
+        padding: 7px 12px;
+        margin: 6px 0;
+        border-radius: 12px;
+        background: #fff3f1;
+        border: 1px solid rgba(186, 26, 26, 0.18);
+        color: #7a1c17;
         font-size: 12px;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       }
       .bwf-collapse-bar.bwf-collapse-bar-expanded {
-        background: rgba(148, 163, 184, 0.08);
-        border-color: rgba(148, 163, 184, 0.45);
-        color: #475569;
+        background: #eff3f7;
+        border-color: rgba(114, 120, 126, 0.24);
+        color: #41484d;
       }
       .bwf-collapse-btn, .bwf-fb-btn {
         background: transparent;
-        border: 1px solid rgba(148, 163, 184, 0.45);
-        border-radius: 4px;
-        padding: 1px 6px;
+        border: 1px solid rgba(114, 120, 126, 0.38);
+        border-radius: 999px;
+        padding: 2px 10px;
         font-size: 11px;
-        color: #64748b;
+        font-weight: 500;
+        color: #41484d;
         cursor: pointer;
         margin-left: 4px;
+        transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
       }
       .bwf-collapse-btn:hover, .bwf-fb-btn:hover {
-        border-color: #00aeec;
-        color: #00aeec;
+        background: rgba(0, 100, 148, 0.08);
+        border-color: #006494;
+        color: #006494;
       }
       .bwf-fb-btn.active-ai {
-        background: #fee2e2;
-        border-color: #ef4444;
-        color: #b91c1c;
+        background: #ffdad6;
+        border-color: #ba1a1a;
+        color: #93000a;
       }
       .bwf-fb-btn.active-human {
-        background: #d1fae5;
-        border-color: #10b981;
-        color: #047857;
+        background: #d1f5e5;
+        border-color: #059669;
+        color: #005138;
+      }
+      .bwf-badge-confirmed.bwf-dark, .bwf-badge-strict.bwf-dark {
+        background: rgba(147, 0, 10, 0.55);
+        color: #ffdad6;
+        border-color: rgba(255, 180, 171, 0.35);
+      }
+      .bwf-badge-suspected.bwf-dark {
+        background: rgba(138, 75, 0, 0.45);
+        color: #ffdea8;
+        border-color: rgba(255, 184, 108, 0.32);
+      }
+      .bwf-badge-human.bwf-dark {
+        background: rgba(0, 81, 56, 0.5);
+        color: #a6f2d1;
+        border-color: rgba(108, 224, 179, 0.3);
+      }
+      .bwf-badge-debug-human.bwf-dark {
+        background: rgba(140, 145, 152, 0.2);
+        color: #c1c7ce;
+        border-color: rgba(140, 145, 152, 0.32);
+      }
+      .bwf-collapse-bar.bwf-dark {
+        background: rgba(147, 0, 10, 0.24);
+        border-color: rgba(255, 180, 171, 0.26);
+        color: #ffdad6;
+      }
+      .bwf-collapse-bar.bwf-collapse-bar-expanded.bwf-dark {
+        background: rgba(65, 72, 77, 0.34);
+        border-color: rgba(193, 199, 206, 0.24);
+        color: #c1c7ce;
+      }
+      .bwf-collapse-bar.bwf-dark .bwf-collapse-btn,
+      .bwf-fb-wrap.bwf-dark .bwf-fb-btn {
+        border-color: rgba(193, 199, 206, 0.35);
+        color: #c1c7ce;
+      }
+      .bwf-collapse-bar.bwf-dark .bwf-collapse-btn:hover,
+      .bwf-fb-wrap.bwf-dark .bwf-fb-btn:hover {
+        background: rgba(142, 205, 255, 0.14);
+        border-color: #8ecdff;
+        color: #8ecdff;
+      }
+      .bwf-fb-wrap.bwf-dark .bwf-fb-btn.active-ai {
+        background: rgba(147, 0, 10, 0.6);
+        border-color: #ffb4ab;
+        color: #ffdad6;
+      }
+      .bwf-fb-wrap.bwf-dark .bwf-fb-btn.active-human {
+        background: rgba(0, 81, 56, 0.6);
+        border-color: #77d9b0;
+        color: #a6f2d1;
       }
       .bwf-hidden-content {
         display: none !important;
@@ -3003,7 +4072,13 @@
       if (dataObj && dataObj.rpid) {
         const rpid = Number(dataObj.rpid);
         if (!state.commentMetaMap.has(rpid) || (engine.loaded && !state.scoreMap.has(rpid))) {
-          ingestSingleReplyObj(dataObj);
+          const isTopEl =
+            Boolean(el.tagName && el.tagName.toLowerCase() === "bili-comment-renderer") ||
+            Boolean(el.classList && el.classList.contains("reply-item"));
+          ingestSingleReplyObj(dataObj, "", 0, isTopEl);
+          if (isTopEl) {
+            schedulePass2WindowRescore(state.currentVideoKey);
+          }
         }
         return rpid;
       }
@@ -3034,7 +4109,7 @@
 
     async function handleUserFeedback(rpid, label) {
       const comment = state.commentMetaMap.get(rpid);
-      if (!comment || !engine.loaded) return;
+      if (!comment) return;
       const existing = engine.manualOverrides.get(rpid);
       if (existing && existing.label === label) {
         engine.removeManualSample(rpid);
@@ -3083,6 +4158,7 @@
         ((state.visualMode === "tiered" && sb.isStrictAi) ||
           (state.visualMode === "hide_all" && sb.isAi));
       const isCollapsed = autoShouldCollapse && !state.expandedRpids.has(rpid);
+      const isDark = detectDarkTheme();
 
       // 1. Render Feedback Buttons ONLY in Debug Mode AND when comment is NOT collapsed
       if (footerEl) {
@@ -3116,6 +4192,7 @@
             footerEl.appendChild(fbWrap);
           }
           fbWrap._bwfRpid = rpid;
+          fbWrap.classList.toggle("bwf-dark", isDark);
           const manual = engine.manualOverrides.get(rpid);
           const btnAi = fbWrap.querySelector(".bwf-btn-ai");
           const btnHuman = fbWrap.querySelector(".bwf-btn-human");
@@ -3148,32 +4225,36 @@
           if (sb.manualLabel === 0) {
             badge.className = "bwf-badge bwf-badge-human";
             badge.textContent = "已标为真人";
+          } else if (sb.source === "manual_override" && sb.manualLabel === 1) {
+            badge.className = "bwf-badge bwf-badge-confirmed";
+            badge.textContent = "确认 AI";
+          } else if (sb.source && sb.source.startsWith("anchor_")) {
+            badge.className = "bwf-badge bwf-badge-confirmed";
+            badge.textContent = "确认 AI";
           } else if (sb.isStrictAi) {
             badge.className = "bwf-badge bwf-badge-strict";
-            badge.textContent = state.debugMode
-              ? sb.source.startsWith("anchor_")
-                ? "规则 AI"
-                : `高置信 AI (${pct}%)`
-              : sb.source.startsWith("anchor_")
-              ? "规则 AI"
-              : "高置信 AI";
+            badge.textContent = state.debugMode ? `大概率 AI (${pct}%)` : "大概率 AI";
           } else if (sb.isAi) {
             badge.className = "bwf-badge bwf-badge-suspected";
-            badge.textContent = state.debugMode ? `疑似 AI (${pct}%)` : "疑似 AI";
+            badge.textContent = state.debugMode ? `可能 AI (${pct}%)` : "可能 AI";
           } else {
             badge.className = "bwf-badge bwf-badge-debug-human";
             badge.textContent = `人类 (${pct}%)`;
           }
+          badge.classList.toggle("bwf-dark", isDark);
+          const p1Pct = ((sb.p1 !== undefined ? sb.p1 : sb.prob) * 100).toFixed(1);
+          const p2Text = sb.pass2Applied && sb.p2 !== null && sb.p2 !== undefined
+            ? `${(sb.p2 * 100).toFixed(1)}%（同页改写相似度 ${Number(sb.uMaxWcBand || 0).toFixed(3)}，窗口 ${sb.windowValidLong}/${sb.windowTotal}）`
+            : `未触发（${sb.pass2Reason || "-"}）`;
           badge.title = state.debugMode
             ? [
                 `来源: ${sb.source}${sb.matchedRule ? " | 规则: " + sb.matchedRule : ""}`,
-                `分词: ${engine.jiebaReady ? "jieba-wasm" : "RMM 回退"}`,
-                `综合概率: ${pct}%`,
-                `句式对比 Δ_struct: ${sb.deltaStruct}`,
-                `内容对比 Δ_content: ${sb.deltaContent}`,
-                `修辞 s_rhetoric: ${sb.sRhetoric} | 标点 s_punct: ${sb.sPunct}`,
-                `标题相关度 s_meta: ${sb.sMeta}` +
-                  (sb.hasSubtitle ? ` | 字幕相关度 s_sub: ${sb.sSubGlobal}` : ""),
+                `模型档位: ${engine.edgeTier === "compact_1k" ? "轻量版" : "标准版"} | 分词: ${engine.jiebaReady ? "jieba-wasm" : "内置词表回退"}`,
+                `初筛得分: ${p1Pct}% | 命中特征词: ${sb.ngramHits || 0}（得分 ${sb.ngramScore || 0}）`,
+                `同页聚合复判: ${p2Text}`,
+                `修辞特征: ${sb.sRhetoric} | 标点规范度: ${sb.sPunct} | 有效字数: ${sb.effLen || 0}`,
+                `标题相关度: ${sb.sMeta}` +
+                  (sb.hasSubtitle ? ` | 字幕相关度: ${sb.sSubGlobal}` : ""),
               ].join("\n")
             : "";
         } else if (badge) {
@@ -3214,26 +4295,30 @@
             bodyEl.parentNode.insertBefore(bar, bodyEl);
           }
           bar._bwfRpid = rpid;
+          bar.classList.toggle("bwf-dark", isDark);
 
           const txt = bar.querySelector(".bwf-collapse-text");
           const toggleBtn = bar.querySelector(".bwf-toggle-collapse");
           const pct = (sb.prob * 100).toFixed(1);
+          const p1Short = ((sb.p1 !== undefined ? sb.p1 : sb.prob) * 100).toFixed(1);
           const detailSuffix = state.debugMode
             ? sb.source.startsWith("anchor_")
-              ? ` · 命中规则: ${sb.source}`
-              : ` · 置信度 ${pct}% (Δs=${sb.deltaStruct}, rhet=${sb.sRhetoric})`
+              ? ` · 规则命中: ${sb.source}`
+              : sb.pass2Applied
+              ? ` · 复判 ${pct}%（初筛 ${p1Short}%，同页改写 ${Number(sb.uMaxWcBand || 0).toFixed(2)}）`
+              : ` · 初筛 ${p1Short}%`
             : "";
 
           if (isCollapsed) {
             bodyEl.classList.add("bwf-hidden-content");
             bar.classList.remove("bwf-collapse-bar-expanded");
-            const nextTxt = `已折叠疑似 AI 评论${detailSuffix}`;
+            const nextTxt = `已折叠 AI 评论${detailSuffix}`;
             if (txt && txt.textContent !== nextTxt) txt.textContent = nextTxt;
             if (toggleBtn && toggleBtn.textContent !== "展开") toggleBtn.textContent = "展开";
           } else {
             bodyEl.classList.remove("bwf-hidden-content");
             bar.classList.add("bwf-collapse-bar-expanded");
-            const nextTxt = `已展开疑似 AI 评论${detailSuffix}`;
+            const nextTxt = `已展开 AI 评论${detailSuffix}`;
             if (txt && txt.textContent !== nextTxt) txt.textContent = nextTxt;
             if (toggleBtn && toggleBtn.textContent !== "收起") toggleBtn.textContent = "收起";
           }
@@ -3295,7 +4380,12 @@
       let scanned = 0;
       let suspected = 0;
       let collapsed = 0;
-      for (const sb of state.scoreMap.values()) {
+      const iterRpids =
+        state.activeViewRpids.size > 0
+          ? state.activeViewRpids.values()
+          : state.scoreMap.keys();
+      for (const rpid of iterRpids) {
+        const sb = state.scoreMap.get(rpid);
         if (!sb) continue;
         scanned += 1;
         if (sb.isAi) suspected += 1;
@@ -3379,45 +4469,284 @@
     }
 
     let panelHost = null;
+    let panelDragState = {
+      movedWhileOpen: false,
+      savedFabPosBeforeOpen: null,
+      anchorRight: true,
+      anchorBottom: true,
+    };
+
+    function detectDarkTheme() {
+      try {
+        const html = document.documentElement;
+        const body = document.body;
+        const commentHost = document.querySelector("bili-comments, #commentapp, #comment");
+        const readAttrs = (el) => {
+          if (!el || typeof el.getAttribute !== "function") return {};
+          return {
+            "data-darkreader-scheme": el.getAttribute("data-darkreader-scheme") || "",
+            "data-dark": el.getAttribute("data-dark") || "",
+            "data-theme": el.getAttribute("data-theme") || "",
+            "data-color-scheme": el.getAttribute("data-color-scheme") || "",
+          };
+        };
+        const getBg = (el) =>
+          el && typeof getComputedStyle === "function" ? getComputedStyle(el).backgroundColor || "" : "";
+        return detectDarkThemeFromEnv({
+          htmlClasses: html && html.classList ? Array.from(html.classList) : [],
+          htmlAttrs: readAttrs(html),
+          bodyClasses: body && body.classList ? Array.from(body.classList) : [],
+          bodyAttrs: readAttrs(body),
+          commentBgColor: getBg(commentHost),
+          bodyBgColor: getBg(body),
+          htmlBgColor: getBg(html),
+        });
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function applyThresholdsToAllScoresAndRefresh() {
+      for (const sb of state.scoreMap.values()) {
+        engine.applyThresholdsToScoreBreakdown(sb);
+      }
+      refreshAllCommentsUI();
+    }
+
+    function getDisplayThresholdsPct() {
+      const th = engine.getEffectiveThresholds(Boolean(state.pass2Enabled && engine.p2 && engine.p2.enabled));
+      return {
+        optPct: Math.max(
+          5,
+          Math.min(99, Math.round(Number(th.tau_opt || DEFAULT_EDGE_THRESHOLDS.tau_opt) * 100))
+        ),
+        strictPct: Math.max(
+          5,
+          Math.min(99, Math.round(Number(th.tau_strict || DEFAULT_EDGE_THRESHOLDS.tau_strict) * 100))
+        ),
+        isCustom: Boolean(state.customThresholds),
+      };
+    }
+
+    function getViewportSize() {
+      const vw =
+        (document.documentElement && document.documentElement.clientWidth) ||
+        window.innerWidth ||
+        1280;
+      const vh =
+        (document.documentElement && document.documentElement.clientHeight) ||
+        window.innerHeight ||
+        720;
+      return { vw, vh };
+    }
+
+    function clampWidgetPosition(widgetEl, desiredX, desiredY, lockedW = 0, lockedH = 0) {
+      const { vw, vh } = getViewportSize();
+      const pad = 12;
+      const rect = widgetEl.getBoundingClientRect();
+      const measuredW = Math.max(rect.width || 0, widgetEl.offsetWidth || 0);
+      const measuredH = Math.max(rect.height || 0, widgetEl.offsetHeight || 0);
+      const w = lockedW > 0 ? lockedW : measuredW || (state.panelOpen ? 368 : 118);
+      const h = lockedH > 0 ? lockedH : measuredH || (state.panelOpen ? 540 : 48);
+      const maxX = Math.max(pad, vw - w - pad);
+      const maxY = Math.max(pad, vh - h - pad);
+      const x = Math.max(pad, Math.min(maxX, Math.round(desiredX)));
+      const y = Math.max(pad, Math.min(maxY, Math.round(desiredY)));
+      widgetEl.style.left = `${x}px`;
+      widgetEl.style.top = `${y}px`;
+      return { x, y, w, h, vw, vh };
+    }
+
+    function positionWidgetForCurrentState(widgetEl) {
+      if (!widgetEl) return;
+      const { vw, vh } = getViewportSize();
+      if (!state.widgetPos) {
+        const defaultW = state.panelOpen ? 368 : 118;
+        const defaultH = state.panelOpen ? 540 : 48;
+        state.widgetPos = {
+          x: Math.max(12, vw - defaultW - 24),
+          y: Math.max(12, vh - defaultH - 84),
+        };
+      }
+      const clamped = clampWidgetPosition(widgetEl, state.widgetPos.x, state.widgetPos.y);
+      state.widgetPos = { x: clamped.x, y: clamped.y };
+    }
+
+    function setPanelOpen(nextOpen) {
+      const sr = panelHost && panelHost.shadowRoot;
+      const widgetEl = sr && sr.querySelector("#bwf-widget");
+      if (!widgetEl) {
+        state.panelOpen = Boolean(nextOpen);
+        return;
+      }
+      const { vw, vh } = getViewportSize();
+      const prevRect = widgetEl.getBoundingClientRect();
+
+      if (nextOpen && !state.panelOpen) {
+        panelDragState.savedFabPosBeforeOpen = { x: prevRect.left, y: prevRect.top };
+        panelDragState.movedWhileOpen = false;
+        panelDragState.anchorRight = prevRect.left + prevRect.width / 2 > vw / 2;
+        panelDragState.anchorBottom = prevRect.top + prevRect.height / 2 > vh / 2;
+        state.panelOpen = true;
+        widgetEl.classList.add("is-open");
+        refreshPanelUI();
+        const newRect = widgetEl.getBoundingClientRect();
+        const targetX = panelDragState.anchorRight ? prevRect.right - newRect.width : prevRect.left;
+        const targetY = panelDragState.anchorBottom ? prevRect.bottom - newRect.height : prevRect.top;
+        const clamped = clampWidgetPosition(widgetEl, targetX, targetY);
+        state.widgetPos = { x: clamped.x, y: clamped.y };
+      } else if (!nextOpen && state.panelOpen) {
+        state.panelOpen = false;
+        widgetEl.classList.remove("is-open");
+        refreshPanelUI();
+        const fabRect = widgetEl.getBoundingClientRect();
+        let targetX;
+        let targetY;
+        if (!panelDragState.movedWhileOpen && panelDragState.savedFabPosBeforeOpen) {
+          targetX = panelDragState.savedFabPosBeforeOpen.x;
+          targetY = panelDragState.savedFabPosBeforeOpen.y;
+        } else {
+          targetX = panelDragState.anchorRight ? prevRect.right - fabRect.width : prevRect.left;
+          targetY = panelDragState.anchorBottom ? prevRect.bottom - fabRect.height : prevRect.top;
+        }
+        const clamped = clampWidgetPosition(widgetEl, targetX, targetY);
+        state.widgetPos = { x: clamped.x, y: clamped.y };
+        saveSetting("widgetPos", state.widgetPos);
+      } else {
+        refreshPanelUI();
+      }
+    }
+
     function refreshPanelUI() {
       if (!panelHost || !panelHost.shadowRoot) return;
       const sr = panelHost.shadowRoot;
-      const fab = sr.querySelector("#bwf-toggle");
-      if (fab) {
-        fab.style.bottom = `${state.fabBottom}px`;
-      }
-      const drawer = sr.querySelector(".bwf-drawer");
-      if (!drawer) return;
-      drawer.style.display = state.panelOpen ? "block" : "none";
-      drawer.style.bottom = `${Math.min(520, state.fabBottom + 42)}px`;
+      const widgetEl = sr.querySelector("#bwf-widget");
+      if (!widgetEl) return;
 
-      const statusEl = sr.querySelector("#bwf-status");
-      if (statusEl) {
-        const cv = (engine.meta && engine.meta.cv_metrics) || {};
-        const modeLabel = engine.loaded
-          ? `<b style="color:#10b981">规则与向量模型已就绪</b>`
-          : `<b style="color:#0284c7">规则匹配已启用（等待加载模型）</b>`;
-        const rowBadge = (a, label) => {
-          const color = a.ready ? "#059669" : "#d97706";
-          const det = a.detail ? ` <span style="color:#64748b">(${a.detail})</span>` : "";
-          return `<div>• ${label}: <b style="color:${color}">${a.status}</b>${det}</div>`;
+      widgetEl.setAttribute("data-theme", detectDarkTheme() ? "dark" : "light");
+      widgetEl.classList.toggle("is-open", Boolean(state.panelOpen));
+
+      const st = state.pageStats || { scanned: 0, suspected: 0, collapsed: 0 };
+      const fabCountEl = sr.querySelector("#bwf-fab-count");
+      if (fabCountEl) {
+        if (st.suspected > 0) {
+          fabCountEl.textContent = String(st.suspected);
+          fabCountEl.style.display = "inline-flex";
+        } else {
+          fabCountEl.style.display = "none";
+        }
+      }
+
+      // 1. Minimal Status Pill (state + version only)
+      const statusPill = sr.querySelector("#bwf-status-pill");
+      if (statusPill) {
+        const ver = (engine.meta && engine.meta.version) || "";
+        const verSuffix = ver ? ` · ${ver}` : "";
+        if (state.syncingAssets) {
+          statusPill.className = "md-status-pill is-syncing";
+          statusPill.textContent = `同步中${verSuffix}`;
+        } else if (engine.loaded) {
+          statusPill.className = "md-status-pill is-ready";
+          statusPill.textContent = `已就绪${verSuffix}`;
+        } else if (state.assets.classifier.status === "加载失败" || state.assets.model.status === "加载失败") {
+          statusPill.className = "md-status-pill is-warn";
+          statusPill.textContent = "内置规则";
+        } else {
+          statusPill.className = "md-status-pill is-syncing";
+          statusPill.textContent = "加载中...";
+        }
+      }
+
+      // 2. Minimal Model & Manual Annotation Overview
+      const summaryEl = sr.querySelector("#bwf-model-summary");
+      if (summaryEl) {
+        const loadedText = engine.loaded
+          ? "模型已加载"
+          : engine.rulesLoaded
+          ? "规则已启用（模型加载中）"
+          : "初始化中";
+        summaryEl.innerHTML =
+          `<span class="md-dot ${engine.loaded ? "is-ready" : ""}"></span>` +
+          `<span>${loadedText}</span>` +
+          `<span class="md-sep">·</span>` +
+          `<span>手动标注 <b>${engine.manualOverrides.size}</b> 条</span>`;
+      }
+
+      // 3. Page Stats
+      const statScanned = sr.querySelector("#bwf-stat-scanned");
+      const statSuspected = sr.querySelector("#bwf-stat-suspected");
+      const statCollapsed = sr.querySelector("#bwf-stat-collapsed");
+      if (statScanned) statScanned.textContent = String(st.scanned);
+      if (statSuspected) statSuspected.textContent = String(st.suspected);
+      if (statCollapsed) statCollapsed.textContent = String(st.collapsed);
+
+      // 4. Component Diagnostics (tucked inside advanced/data-source details only)
+      const diagEl = sr.querySelector("#bwf-asset-diag");
+      if (diagEl) {
+        const rowItem = (a, label) => {
+          const cls = a.ready ? "is-ok" : "is-warn";
+          const det = a.detail ? ` (${a.detail})` : "";
+          return `<div class="md-diag-row"><span>${label}</span><span class="md-diag-val ${cls}">${a.status}${det}</span></div>`;
         };
-        const poolSummary = engine.dataLoaded
-          ? `样本库: ${engine.nPos}+${engine.nNeg} 条 | 5 折 AUC: ${cv.roc_auc || "-"} | 本地补充: +${engine.localPosPool.length}/-${engine.localNegPool.length} · 标注 <b>${engine.manualOverrides.size}</b> 条`
-          : `本地补充: +${engine.localPosPool.length}/-${engine.localNegPool.length} · 手动标注 <b>${engine.manualOverrides.size}</b> 条`;
-        statusEl.innerHTML =
-          `<div style="margin-bottom:4px">状态: ${modeLabel}${state.syncingAssets ? " · 同步中" : ""}</div>` +
-          rowBadge(state.assets.rules, "锚点规则 anchor_rules.json") +
-          rowBadge(state.assets.jieba, "分词模块 jieba-wasm") +
-          rowBadge(state.assets.model, "词向量模型 ritrieve-zh-v1-m2v") +
-          rowBadge(state.assets.pool, "特征库 pool.safetensors") +
-          `<div style="margin-top:4px;color:#475569">${poolSummary}</div>`;
+        diagEl.innerHTML =
+          rowItem(state.assets.rules, "规则") +
+          rowItem(state.assets.jieba, "分词") +
+          rowItem(state.assets.model, "词向量") +
+          rowItem(state.assets.classifier, "分类模型");
       }
-      const statsEl = sr.querySelector("#bwf-page-stats");
-      if (statsEl) {
-        const st = state.pageStats || { scanned: 0, suspected: 0, collapsed: 0 };
-        statsEl.textContent = `本页统计: 已扫描 ${st.scanned} | 疑似 AI ${st.suspected} | 已折叠 ${st.collapsed}`;
+
+      // 5. Adjustable Threshold Sliders
+      const thInfo = getDisplayThresholdsPct();
+      const optSlider = sr.querySelector("#bwf-th-opt");
+      const strictSlider = sr.querySelector("#bwf-th-strict");
+      const optValEl = sr.querySelector("#bwf-th-opt-val");
+      const strictValEl = sr.querySelector("#bwf-th-strict-val");
+      const thModeBadge = sr.querySelector("#bwf-th-mode-badge");
+      const thResetBtn = sr.querySelector("#bwf-th-reset-btn");
+      if (optSlider) {
+        optSlider.value = String(thInfo.optPct);
+        optSlider.style.setProperty("--md-slider-pct", `${((thInfo.optPct - 5) / 94) * 100}%`);
       }
+      if (strictSlider) {
+        strictSlider.value = String(thInfo.strictPct);
+        strictSlider.style.setProperty("--md-slider-pct", `${((thInfo.strictPct - 5) / 94) * 100}%`);
+      }
+      if (optValEl) optValEl.textContent = `${thInfo.optPct}%`;
+      if (strictValEl) strictValEl.textContent = `${thInfo.strictPct}%`;
+      if (thModeBadge) {
+        thModeBadge.textContent = thInfo.isCustom ? "自定义" : "模型默认";
+        thModeBadge.classList.toggle("is-custom", thInfo.isCustom);
+      }
+      if (thResetBtn) {
+        thResetBtn.disabled = !thInfo.isCustom;
+      }
+
+      // 6. Segmented Controls & MD3 Switches
+      for (const btn of sr.querySelectorAll("[data-bwf-tier]")) {
+        const active = btn.getAttribute("data-bwf-tier") === state.edgeTier;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      for (const btn of sr.querySelectorAll("[data-bwf-visual]")) {
+        const active = btn.getAttribute("data-bwf-visual") === state.visualMode;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      const visualHint = sr.querySelector("#bwf-visual-hint");
+      if (visualHint) {
+        visualHint.textContent =
+          state.visualMode === "tiered"
+            ? "大概率与确认 AI 自动折叠，可能 AI 仅打标"
+            : state.visualMode === "badge_only"
+            ? "所有识别出的 AI 评论均仅打标不折叠"
+            : "可能、大概率与确认 AI 全部自动折叠";
+      }
+
+      const p2Chk = sr.querySelector("#bwf-pass2-enabled");
+      if (p2Chk) p2Chk.checked = Boolean(state.pass2Enabled);
+      const dbgChk = sr.querySelector("#bwf-debug-mode");
+      if (dbgChk) dbgChk.checked = Boolean(state.debugMode);
+
       const rulesInp = sr.querySelector("#bwf-src-rules");
       if (rulesInp && document.activeElement !== rulesInp) rulesInp.value = state.rulesUrl;
       const modelInp = sr.querySelector("#bwf-src-model");
@@ -3427,14 +4756,7 @@
       const wasmInp = sr.querySelector("#bwf-src-wasm");
       if (wasmInp && document.activeElement !== wasmInp) wasmInp.value = state.jiebaWasmUrl;
 
-      for (const r of sr.querySelectorAll("input[name='bwf_update_mode']")) {
-        r.checked = r.value === state.updateMode;
-      }
-      for (const r of sr.querySelectorAll("input[name='bwf_visual_mode']")) {
-        r.checked = r.value === state.visualMode;
-      }
-      const dbgChk = sr.querySelector("#bwf-debug-mode");
-      if (dbgChk) dbgChk.checked = Boolean(state.debugMode);
+      positionWidgetForCurrentState(widgetEl);
     }
 
     function mountControlPanel() {
@@ -3444,142 +4766,1010 @@
       const sr = panelHost.attachShadow({ mode: "open" });
       sr.innerHTML = `
         <style>
-          .bwf-fab {
-            position: fixed; right: 68px; bottom: ${state.fabBottom}px; z-index: 99999;
-            background: #0f172a; color: #f8fafc; border: 1px solid #334155;
-            border-radius: 999px; padding: 8px 14px; font-size: 12px; font-weight: 600;
-            cursor: grab; box-shadow: 0 6px 18px rgba(0,0,0,0.22); touch-action: none; user-select: none;
+          :host {
+            all: initial;
           }
-          .bwf-fab:hover { background: #1e293b; border-color: #00aeec; }
-          .bwf-drawer {
-            display: none; position: fixed; right: 68px; bottom: ${Math.min(520, state.fabBottom + 42)}px; z-index: 99999;
-            width: 360px; max-height: 76vh; overflow-y: auto;
-            background: #ffffff; color: #1e293b; border: 1px solid #cbd5e1;
-            border-radius: 12px; padding: 14px; font-size: 12px;
-            box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22); font-family: system-ui, sans-serif;
+          .bwf-widget {
+            --md-primary: #006494;
+            --md-on-primary: #ffffff;
+            --md-primary-container: #cbe6ff;
+            --md-on-primary-container: #001e30;
+            --md-secondary-container: #d3e5f5;
+            --md-on-secondary-container: #0c1d29;
+            --md-surface: #f7f9fc;
+            --md-surface-container-low: #f1f4f9;
+            --md-surface-container: #ebf0f6;
+            --md-surface-container-high: #e4ebf2;
+            --md-surface-container-highest: #dce4ed;
+            --md-on-surface: #181c20;
+            --md-on-surface-variant: #41484d;
+            --md-outline: #72787e;
+            --md-outline-variant: #c1c7ce;
+            --md-error: #ba1a1a;
+            --md-error-container: #ffdad6;
+            --md-on-error-container: #410002;
+            --md-ok: #006c4c;
+            --md-ok-container: #c8f5e0;
+            --md-warn: #8a4b00;
+            --md-warn-container: #ffefd5;
+            --md-elev-3: 0 4px 12px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.12);
+            --md-elev-card: 0 12px 32px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.10);
+
+            position: fixed;
+            z-index: 99999;
+            font-family: "Roboto", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+            color: var(--md-on-surface);
+            box-sizing: border-box;
+            user-select: none;
+            transition: border-radius 220ms cubic-bezier(0.2, 0, 0, 1),
+                        box-shadow 220ms cubic-bezier(0.2, 0, 0, 1);
           }
-          .bwf-title { font-size: 14px; font-weight: 700; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
-          .bwf-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; line-height: 1.6; }
-          .bwf-btn { padding: 5px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-size: 12px; }
-          .bwf-btn-primary { background: #00aeec; color: #fff; border-color: #00aeec; }
-          .bwf-row { display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
-          .bwf-input { flex: 1; min-width: 140px; padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; }
-          label.bwf-opt { display: block; margin: 3px 0; cursor: pointer; }
+          .bwf-widget[data-theme="dark"] {
+            --md-primary: #8ecdff;
+            --md-on-primary: #00344f;
+            --md-primary-container: #004b70;
+            --md-on-primary-container: #cbe6ff;
+            --md-secondary-container: #384956;
+            --md-on-secondary-container: #d3e5f5;
+            --md-surface: #111418;
+            --md-surface-container-low: #181c20;
+            --md-surface-container: #1d2126;
+            --md-surface-container-high: #262b30;
+            --md-surface-container-highest: #31363c;
+            --md-on-surface: #e0e2e8;
+            --md-on-surface-variant: #c1c7ce;
+            --md-outline: #8b9198;
+            --md-outline-variant: #41484d;
+            --md-error: #ffb4ab;
+            --md-error-container: #93000a;
+            --md-on-error-container: #ffdad6;
+            --md-ok: #77d9b0;
+            --md-ok-container: #005138;
+            --md-warn: #ffba69;
+            --md-warn-container: #633400;
+            --md-elev-3: 0 4px 16px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.35);
+            --md-elev-card: 0 14px 36px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36);
+          }
+          .bwf-widget * {
+            box-sizing: border-box;
+          }
+          .bwf-widget.is-dragging {
+            transition: none !important;
+          }
+          .bwf-widget:not(.is-open) {
+            width: max-content;
+          }
+
+          /* Collapsed Extended FAB Face */
+          .bwf-fab-face {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            width: max-content;
+            flex-shrink: 0;
+            white-space: nowrap;
+            height: 46px;
+            padding: 0 16px 0 14px;
+            border: 1px solid rgba(0, 100, 148, 0.14);
+            border-radius: 16px;
+            background: var(--md-primary-container);
+            color: var(--md-on-primary-container);
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 0.15px;
+            cursor: grab;
+            touch-action: none;
+            box-shadow: var(--md-elev-3);
+            transition: filter 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+          }
+          .bwf-fab-face > span {
+            white-space: nowrap;
+            flex-shrink: 0;
+          }
+          .bwf-fab-face:hover {
+            filter: brightness(0.97);
+            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.2);
+          }
+          .bwf-widget.is-dragging .bwf-fab-face {
+            cursor: grabbing;
+          }
+          .bwf-fab-icon {
+            width: 18px;
+            height: 18px;
+            flex-shrink: 0;
+          }
+          .bwf-fab-count {
+            display: none;
+            align-items: center;
+            justify-content: center;
+            min-width: 20px;
+            height: 20px;
+            padding: 0 6px;
+            border-radius: 999px;
+            background: var(--md-primary);
+            color: var(--md-on-primary);
+            font-size: 11px;
+            font-weight: 700;
+            line-height: 1;
+          }
+          .bwf-widget.is-open .bwf-fab-face {
+            display: none;
+          }
+
+          /* Expanded Unified MD3 Surface Card */
+          .bwf-panel-face {
+            display: none;
+            flex-direction: column;
+            width: 368px;
+            max-width: calc(100vw - 24px);
+            max-height: min(680px, calc(100vh - 24px));
+            border-radius: 28px;
+            background: var(--md-surface);
+            border: 1px solid var(--md-outline-variant);
+            box-shadow: var(--md-elev-card);
+            overflow: hidden;
+          }
+          .bwf-widget.is-open .bwf-panel-face {
+            display: flex;
+            animation: bwf-morph-in 180ms cubic-bezier(0.2, 0, 0, 1);
+          }
+          @keyframes bwf-morph-in {
+            from { opacity: 0.65; transform: scale(0.94); }
+            to { opacity: 1; transform: scale(1); }
+          }
+
+          /* Draggable Top Header */
+          .bwf-card-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 14px 14px 12px 18px;
+            background: var(--md-surface);
+            border-bottom: 1px solid var(--md-outline-variant);
+            cursor: grab;
+            touch-action: none;
+            flex-shrink: 0;
+          }
+          .bwf-widget.is-dragging .bwf-card-header {
+            cursor: grabbing;
+          }
+          .bwf-header-left {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+          }
+          .bwf-grip {
+            width: 14px;
+            height: 14px;
+            color: var(--md-outline);
+            flex-shrink: 0;
+          }
+          .bwf-app-title {
+            font-size: 15px;
+            font-weight: 600;
+            color: var(--md-on-surface);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          .bwf-header-right {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+          }
+          .md-status-pill {
+            display: inline-flex;
+            align-items: center;
+            height: 24px;
+            padding: 0 10px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            white-space: nowrap;
+          }
+          .md-status-pill.is-ready {
+            background: var(--md-ok-container);
+            color: var(--md-ok);
+          }
+          .md-status-pill.is-syncing {
+            background: var(--md-secondary-container);
+            color: var(--md-on-secondary-container);
+          }
+          .md-status-pill.is-warn {
+            background: var(--md-warn-container);
+            color: var(--md-warn);
+          }
+          .md-icon-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 32px;
+            height: 32px;
+            border-radius: 999px;
+            border: none;
+            background: transparent;
+            color: var(--md-on-surface-variant);
+            cursor: pointer;
+            transition: background-color 140ms ease, color 140ms ease;
+          }
+          .md-icon-btn:hover {
+            background: var(--md-surface-container-highest);
+            color: var(--md-on-surface);
+          }
+
+          /* Scrollable Body */
+          .bwf-card-body {
+            padding: 12px 14px 16px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+          }
+          .bwf-card-body::-webkit-scrollbar {
+            width: 6px;
+          }
+          .bwf-card-body::-webkit-scrollbar-thumb {
+            background: var(--md-outline-variant);
+            border-radius: 999px;
+          }
+
+          /* MD3 Section Card */
+          .md-card {
+            background: var(--md-surface-container-low);
+            border-radius: 16px;
+            padding: 12px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+          }
+          .md-section-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+          }
+          .md-section-title {
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.3px;
+            color: var(--md-on-surface-variant);
+          }
+
+          /* Overview & Stats */
+          .md-summary-line {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12px;
+            color: var(--md-on-surface-variant);
+          }
+          .md-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            background: var(--md-outline);
+            flex-shrink: 0;
+          }
+          .md-dot.is-ready {
+            background: var(--md-ok);
+          }
+          .md-sep {
+            opacity: 0.5;
+          }
+          .md-stats-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+          }
+          .md-stat-tile {
+            background: var(--md-surface-container);
+            border-radius: 12px;
+            padding: 8px 10px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 2px;
+          }
+          .md-stat-num {
+            font-size: 16px;
+            font-weight: 700;
+            color: var(--md-on-surface);
+            line-height: 1.2;
+          }
+          .md-stat-label {
+            font-size: 11px;
+            color: var(--md-on-surface-variant);
+          }
+
+          /* MD3 Sliders */
+          .md-th-badge {
+            display: inline-flex;
+            align-items: center;
+            height: 20px;
+            padding: 0 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 500;
+            background: var(--md-surface-container-highest);
+            color: var(--md-on-surface-variant);
+          }
+          .md-th-badge.is-custom {
+            background: var(--md-primary-container);
+            color: var(--md-on-primary-container);
+          }
+          .md-slider-group {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+          }
+          .md-slider-label-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 12px;
+            color: var(--md-on-surface);
+          }
+          .md-slider-val {
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            color: var(--md-primary);
+            min-width: 36px;
+            text-align: right;
+          }
+          .md-slider {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 100%;
+            height: 6px;
+            border-radius: 999px;
+            background: linear-gradient(
+              to right,
+              var(--md-primary) 0%,
+              var(--md-primary) var(--md-slider-pct, 75%),
+              var(--md-surface-container-highest) var(--md-slider-pct, 75%),
+              var(--md-surface-container-highest) 100%
+            );
+            outline: none;
+            cursor: pointer;
+            margin: 6px 0 2px;
+          }
+          .md-slider::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 18px;
+            height: 18px;
+            border-radius: 999px;
+            background: var(--md-primary);
+            border: 2px solid var(--md-surface);
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+            transition: transform 120ms ease, box-shadow 120ms ease;
+          }
+          .md-slider::-webkit-slider-thumb:hover {
+            transform: scale(1.12);
+            box-shadow: 0 0 0 6px rgba(0, 100, 148, 0.14);
+          }
+          .md-slider::-moz-range-thumb {
+            width: 18px;
+            height: 18px;
+            border-radius: 999px;
+            background: var(--md-primary);
+            border: 2px solid var(--md-surface);
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+          }
+
+          /* MD3 Segmented Button */
+          .md-segmented {
+            display: flex;
+            width: 100%;
+            border-radius: 999px;
+            border: 1px solid var(--md-outline-variant);
+            overflow: hidden;
+            background: var(--md-surface);
+          }
+          .md-seg-btn {
+            flex: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            height: 34px;
+            padding: 0 8px;
+            border: none;
+            border-right: 1px solid var(--md-outline-variant);
+            background: transparent;
+            color: var(--md-on-surface-variant);
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background-color 140ms ease, color 140ms ease;
+          }
+          .md-seg-btn:last-child {
+            border-right: none;
+          }
+          .md-seg-btn:hover:not(.is-active) {
+            background: var(--md-surface-container);
+          }
+          .md-seg-btn.is-active {
+            background: var(--md-secondary-container);
+            color: var(--md-on-secondary-container);
+            font-weight: 600;
+          }
+          .md-helper-text {
+            font-size: 11px;
+            color: var(--md-on-surface-variant);
+            line-height: 1.45;
+          }
+
+          /* MD3 Switch Row */
+          .md-switch-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 2px 0;
+            cursor: pointer;
+          }
+          .md-switch-text {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            min-width: 0;
+          }
+          .md-switch-title {
+            font-size: 13px;
+            font-weight: 500;
+            color: var(--md-on-surface);
+          }
+          .md-switch-sub {
+            font-size: 11px;
+            color: var(--md-on-surface-variant);
+          }
+          .md-switch {
+            position: relative;
+            width: 46px;
+            height: 26px;
+            flex-shrink: 0;
+          }
+          .md-switch input {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            opacity: 0;
+            cursor: pointer;
+            z-index: 2;
+          }
+          .md-switch input:focus-visible + .md-switch-track {
+            outline: 2px solid var(--md-primary);
+            outline-offset: 2px;
+          }
+          .md-switch-track {
+            position: absolute;
+            inset: 0;
+            border-radius: 999px;
+            background: var(--md-surface-container-highest);
+            border: 2px solid var(--md-outline);
+            transition: background-color 160ms ease, border-color 160ms ease;
+          }
+          .md-switch-track::after {
+            content: "";
+            position: absolute;
+            top: 50%;
+            left: 4px;
+            width: 14px;
+            height: 14px;
+            border-radius: 999px;
+            background: var(--md-outline);
+            transform: translateY(-50%);
+            transition: left 160ms cubic-bezier(0.2, 0, 0, 1), width 160ms ease, height 160ms ease, background-color 160ms ease;
+          }
+          .md-switch input:checked + .md-switch-track {
+            background: var(--md-primary);
+            border-color: var(--md-primary);
+          }
+          .md-switch input:checked + .md-switch-track::after {
+            left: 22px;
+            width: 18px;
+            height: 18px;
+            background: var(--md-on-primary);
+          }
+
+          /* MD3 Buttons */
+          .md-btn-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+          }
+          .md-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            height: 32px;
+            padding: 0 14px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            border: 1px solid transparent;
+            transition: background-color 140ms ease, filter 140ms ease, opacity 140ms ease;
+          }
+          .md-btn:disabled {
+            opacity: 0.42;
+            cursor: not-allowed;
+          }
+          .md-btn-filled {
+            background: var(--md-primary);
+            color: var(--md-on-primary);
+          }
+          .md-btn-filled:hover:not(:disabled) {
+            filter: brightness(1.06);
+          }
+          .md-btn-tonal {
+            background: var(--md-secondary-container);
+            color: var(--md-on-secondary-container);
+          }
+          .md-btn-tonal:hover:not(:disabled) {
+            filter: brightness(0.96);
+          }
+          .md-btn-outlined {
+            background: transparent;
+            border-color: var(--md-outline-variant);
+            color: var(--md-on-surface);
+          }
+          .md-btn-outlined:hover:not(:disabled) {
+            background: var(--md-surface-container-high);
+          }
+          .md-btn-text {
+            height: 26px;
+            padding: 0 10px;
+            background: transparent;
+            color: var(--md-primary);
+          }
+          .md-btn-text:hover:not(:disabled) {
+            background: var(--md-surface-container-high);
+          }
+          .md-btn-danger {
+            background: transparent;
+            border-color: var(--md-outline-variant);
+            color: var(--md-error);
+          }
+          .md-btn-danger:hover:not(:disabled) {
+            background: var(--md-error-container);
+            color: var(--md-on-error-container);
+            border-color: transparent;
+          }
+
+          /* Advanced Expander & Inputs */
+          .md-details {
+            border-top: 1px solid var(--md-outline-variant);
+            padding-top: 8px;
+          }
+          .md-details summary {
+            cursor: pointer;
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--md-on-surface-variant);
+            list-style: none;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+          }
+          .md-details summary::-webkit-details-marker {
+            display: none;
+          }
+          .md-details summary::after {
+            content: "▾";
+            font-size: 12px;
+            transition: transform 150ms ease;
+          }
+          .md-details[open] summary::after {
+            transform: rotate(180deg);
+          }
+          .md-details-body {
+            margin-top: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+          }
+          .md-diag-box {
+            background: var(--md-surface-container);
+            border-radius: 12px;
+            padding: 8px 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            font-size: 11px;
+          }
+          .md-diag-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 8px;
+            color: var(--md-on-surface-variant);
+          }
+          .md-diag-val {
+            font-weight: 600;
+            text-align: right;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-width: 230px;
+          }
+          .md-diag-val.is-ok {
+            color: var(--md-ok);
+          }
+          .md-diag-val.is-warn {
+            color: var(--md-warn);
+          }
+          .md-input {
+            width: 100%;
+            height: 34px;
+            padding: 0 12px;
+            border-radius: 10px;
+            border: 1px solid var(--md-outline-variant);
+            background: var(--md-surface);
+            color: var(--md-on-surface);
+            font-size: 12px;
+            outline: none;
+            user-select: text;
+          }
+          .md-input:focus {
+            border-color: var(--md-primary);
+            box-shadow: 0 0 0 2px rgba(0, 100, 148, 0.16);
+          }
+          .md-divider {
+            height: 1px;
+            background: var(--md-outline-variant);
+            opacity: 0.65;
+          }
         </style>
-        <button class="bwf-fab" id="bwf-toggle" title="点击打开面板，可上下拖拽调整高度">过滤设置</button>
-        <div class="bwf-drawer">
-          <div class="bwf-title">
-            <span>Bilibili Whale Filter</span>
-            <button class="bwf-btn" id="bwf-close">关闭</button>
-          </div>
-          <div class="bwf-box" id="bwf-status">初始化中...</div>
-          <div class="bwf-box" id="bwf-page-stats">本页统计: 已扫描 0 | 疑似 AI 0 | 已折叠 0</div>
-          <div class="bwf-box">
-            <b>1. 本地资源缓存 (IndexedDB)</b>
-            <div class="bwf-row">
-              <button class="bwf-btn bwf-btn-primary" id="bwf-sync-btn">检查更新</button>
-              <button class="bwf-btn" id="bwf-clear-cache-btn" style="color:#dc2626">清除缓存</button>
+        <div class="bwf-widget" id="bwf-widget" data-theme="light">
+          <button type="button" class="bwf-fab-face" id="bwf-toggle" title="点击展开设置，按住可拖动到屏幕任意位置">
+            <svg class="bwf-fab-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1 14.5l-3.5-3.5 1.41-1.41L11 13.67l4.59-4.59L17 10.5 11 16.5z"/>
+            </svg>
+            <span>过滤设置</span>
+            <span class="bwf-fab-count" id="bwf-fab-count">0</span>
+          </button>
+
+          <div class="bwf-panel-face" id="bwf-panel" role="dialog" aria-label="Bilibili Whale Filter 设置">
+            <div class="bwf-card-header" id="bwf-drag-header" title="按住标题栏可拖动面板">
+              <div class="bwf-header-left">
+                <svg class="bwf-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M9 5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zm6 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM9 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zm6 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM9 16a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zm6 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z"/>
+                </svg>
+                <span class="bwf-app-title">Whale Filter</span>
+              </div>
+              <div class="bwf-header-right">
+                <span class="md-status-pill is-syncing" id="bwf-status-pill">加载中...</span>
+                <button type="button" class="md-icon-btn" id="bwf-close" title="收起为悬浮按钮" aria-label="收起">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>
+                  </svg>
+                </button>
+              </div>
             </div>
-            <details style="margin-top:8px">
-              <summary style="cursor:pointer;color:#475569;font-weight:600">数据源配置与本地导入</summary>
-              <div style="margin-top:6px;display:flex;flex-direction:column;gap:5px">
-                <input class="bwf-input" id="bwf-src-rules" placeholder="自定义规则 URL（留空使用默认源）" />
-                <input class="bwf-input" id="bwf-src-model" placeholder="词向量模型 HF Repo (${DEFAULT_BASE_MODEL_REPO})" />
-                <input class="bwf-input" id="bwf-src-dataset" placeholder="特征库 HF Repo (${DEFAULT_DATASET_REPO})" />
-                <input class="bwf-input" id="bwf-src-wasm" placeholder="自定义 jieba-wasm URL（留空使用默认源）" />
-                <div class="bwf-row">
-                  <button class="bwf-btn" id="bwf-save-src-btn">保存并同步</button>
-                  <button class="bwf-btn" id="bwf-reset-src-btn">恢复默认</button>
-                  <input type="file" id="bwf-file-input" accept=".json,.safetensors,.wasm" multiple style="display:none" />
-                  <button class="bwf-btn" id="bwf-import-btn">导入本地文件</button>
+
+            <div class="bwf-card-body">
+              <div class="md-card">
+                <div class="md-summary-line" id="bwf-model-summary">
+                  <span class="md-dot"></span><span>初始化中 · 手动标注 <b>0</b> 条</span>
+                </div>
+                <div class="md-stats-grid">
+                  <div class="md-stat-tile">
+                    <span class="md-stat-num" id="bwf-stat-scanned">0</span>
+                    <span class="md-stat-label">已扫描</span>
+                  </div>
+                  <div class="md-stat-tile">
+                    <span class="md-stat-num" id="bwf-stat-suspected">0</span>
+                    <span class="md-stat-label">检出 AI</span>
+                  </div>
+                  <div class="md-stat-tile">
+                    <span class="md-stat-num" id="bwf-stat-collapsed">0</span>
+                    <span class="md-stat-label">已折叠</span>
+                  </div>
                 </div>
               </div>
-            </details>
-          </div>
-          <div class="bwf-box">
-            <b>2. 本地样本池更新</b>
-            <label class="bwf-opt"><input type="radio" name="bwf_update_mode" value="manual_only" /> 仅手动标注时更新（默认）</label>
-            <label class="bwf-opt"><input type="radio" name="bwf_update_mode" value="auto_and_manual" /> 自动规则学习 + 手动标注</label>
-            <label class="bwf-opt"><input type="radio" name="bwf_update_mode" value="readonly" /> 仅使用远程特征库（只读）</label>
-          </div>
-          <div class="bwf-box">
-            <b>3. 评论显示方式</b>
-            <label class="bwf-opt"><input type="radio" name="bwf_visual_mode" value="tiered" /> 分级处理：高置信折叠，疑似仅打标</label>
-            <label class="bwf-opt"><input type="radio" name="bwf_visual_mode" value="badge_only" /> 全部只打标不折叠</label>
-            <label class="bwf-opt"><input type="radio" name="bwf_visual_mode" value="hide_all" /> 疑似也全部折叠</label>
-            <label class="bwf-opt" style="margin-top:6px;padding-top:6px;border-top:1px solid #e2e8f0">
-              <input type="checkbox" id="bwf-debug-mode" /> 调试模式（显示得分详情与标注按钮）
-            </label>
-          </div>
-          <div class="bwf-box">
-            <b>4. 标注导出与清理</b>
-            <div class="bwf-row">
-              <button class="bwf-btn" id="bwf-exp-json">导出 JSON</button>
-              <button class="bwf-btn" id="bwf-exp-csv">导出 CSV</button>
-              <button class="bwf-btn" id="bwf-clear-pool" style="color:#dc2626">清空本地标注</button>
+
+              <div class="md-card">
+                <div class="md-section-head">
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <span class="md-section-title">判定阈值</span>
+                    <span class="md-th-badge" id="bwf-th-mode-badge">模型默认</span>
+                  </div>
+                  <button type="button" class="md-btn md-btn-text" id="bwf-th-reset-btn" disabled>恢复默认</button>
+                </div>
+                <div class="md-slider-group">
+                  <div class="md-slider-label-row">
+                    <span>可能 AI 阈值</span>
+                    <span class="md-slider-val" id="bwf-th-opt-val">75%</span>
+                  </div>
+                  <input type="range" class="md-slider" id="bwf-th-opt" min="5" max="99" step="1" value="75" />
+                </div>
+                <div class="md-slider-group">
+                  <div class="md-slider-label-row">
+                    <span>大概率 AI 阈值</span>
+                    <span class="md-slider-val" id="bwf-th-strict-val">90%</span>
+                  </div>
+                  <input type="range" class="md-slider" id="bwf-th-strict" min="5" max="99" step="1" value="90" />
+                </div>
+              </div>
+
+              <div class="md-card">
+                <span class="md-section-title">显示方式</span>
+                <div class="md-segmented" role="group" aria-label="评论显示方式">
+                  <button type="button" class="md-seg-btn is-active" data-bwf-visual="tiered">分级处理</button>
+                  <button type="button" class="md-seg-btn" data-bwf-visual="badge_only">仅打标</button>
+                  <button type="button" class="md-seg-btn" data-bwf-visual="hide_all">全部折叠</button>
+                </div>
+                <div class="md-helper-text" id="bwf-visual-hint">大概率与确认 AI 自动折叠，可能 AI 仅打标</div>
+
+                <div class="md-divider"></div>
+
+                <span class="md-section-title">模型档位</span>
+                <div class="md-segmented" role="group" aria-label="模型档位">
+                  <button type="button" class="md-seg-btn is-active" data-bwf-tier="standard">标准版</button>
+                  <button type="button" class="md-seg-btn" data-bwf-tier="compact_1k">轻量版</button>
+                </div>
+
+                <div class="md-divider"></div>
+
+                <label class="md-switch-row">
+                  <span class="md-switch-text">
+                    <span class="md-switch-title">同页相似评论聚合复判</span>
+                    <span class="md-switch-sub">结合同页上下文降低误判</span>
+                  </span>
+                  <span class="md-switch">
+                    <input type="checkbox" id="bwf-pass2-enabled" />
+                    <span class="md-switch-track"></span>
+                  </span>
+                </label>
+
+                <label class="md-switch-row">
+                  <span class="md-switch-text">
+                    <span class="md-switch-title">调试模式</span>
+                    <span class="md-switch-sub">显示得分明细与手动标注按钮</span>
+                  </span>
+                  <span class="md-switch">
+                    <input type="checkbox" id="bwf-debug-mode" />
+                    <span class="md-switch-track"></span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="md-card">
+                <span class="md-section-title">数据与标注</span>
+                <div class="md-btn-row">
+                  <button type="button" class="md-btn md-btn-filled" id="bwf-sync-btn">检查更新</button>
+                  <button type="button" class="md-btn md-btn-tonal" id="bwf-exp-json">导出 JSON</button>
+                  <button type="button" class="md-btn md-btn-tonal" id="bwf-exp-csv">导出 CSV</button>
+                  <button type="button" class="md-btn md-btn-danger" id="bwf-clear-pool">清空标注</button>
+                </div>
+                <details class="md-details" id="bwf-adv-details">
+                  <summary>数据源配置、本地导入与组件状态</summary>
+                  <div class="md-details-body">
+                    <div class="md-diag-box" id="bwf-asset-diag"></div>
+                    <input class="md-input" id="bwf-src-rules" placeholder="自定义规则 URL（留空使用默认源）" />
+                    <input class="md-input" id="bwf-src-model" placeholder="词向量模型 HF Repo (${DEFAULT_BASE_MODEL_REPO})" />
+                    <input class="md-input" id="bwf-src-dataset" placeholder="分类模型 HF Dataset Repo (${DEFAULT_DATASET_REPO})" />
+                    <input class="md-input" id="bwf-src-wasm" placeholder="自定义 jieba-wasm URL（留空使用默认源）" />
+                    <div class="md-btn-row">
+                      <button type="button" class="md-btn md-btn-tonal" id="bwf-save-src-btn">保存并同步</button>
+                      <button type="button" class="md-btn md-btn-outlined" id="bwf-reset-src-btn">恢复默认</button>
+                      <input type="file" id="bwf-file-input" accept=".json,.safetensors,.wasm" multiple style="display:none" />
+                      <button type="button" class="md-btn md-btn-outlined" id="bwf-import-btn">本地导入</button>
+                      <button type="button" class="md-btn md-btn-danger" id="bwf-clear-cache-btn">清除缓存</button>
+                    </div>
+                  </div>
+                </details>
+              </div>
             </div>
           </div>
         </div>
       `;
 
+      const widgetEl = sr.querySelector("#bwf-widget");
       const fabBtn = sr.querySelector("#bwf-toggle");
-      let fabDragging = false;
-      let fabDraggedMoved = false;
-      let dragStartY = 0;
-      let dragStartBottom = state.fabBottom;
+      const headerEl = sr.querySelector("#bwf-drag-header");
+      const closeBtn = sr.querySelector("#bwf-close");
 
-      fabBtn.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0) return;
-        fabDragging = true;
-        fabDraggedMoved = false;
-        dragStartY = e.clientY;
-        dragStartBottom = state.fabBottom;
-        if (typeof fabBtn.setPointerCapture === "function") {
-          try {
-            fabBtn.setPointerCapture(e.pointerId);
-          } catch (_) {}
-        }
-      });
-      fabBtn.addEventListener("pointermove", (e) => {
-        if (!fabDragging) return;
-        const dy = e.clientY - dragStartY;
-        if (Math.abs(dy) > 5) fabDraggedMoved = true;
-        if (fabDraggedMoved) {
-          const maxBottom = Math.max(120, (window.innerHeight || 720) - 60);
-          state.fabBottom = Math.max(20, Math.min(maxBottom, Math.round(dragStartBottom - dy)));
-          fabBtn.style.bottom = `${state.fabBottom}px`;
-          const drawer = sr.querySelector(".bwf-drawer");
-          if (drawer) drawer.style.bottom = `${Math.min(520, state.fabBottom + 42)}px`;
-        }
-      });
-      const finishFabDrag = () => {
-        if (!fabDragging) return;
-        fabDragging = false;
-        if (fabDraggedMoved) {
-          saveSetting("fabBottom", state.fabBottom);
-        }
-      };
-      fabBtn.addEventListener("pointerup", finishFabDrag);
-      fabBtn.addEventListener("pointercancel", finishFabDrag);
+      function attachFreeDrag(handleEl, { ignoreSelector = "" } = {}) {
+        let dragging = false;
+        let moved = false;
+        let suppressNextClick = false;
+        let suppressTimer = null;
+        let startX = 0;
+        let startY = 0;
+        let originLeft = 0;
+        let originTop = 0;
+        let dragW = 0;
+        let dragH = 0;
 
-      fabBtn.onclick = () => {
-        if (fabDraggedMoved) {
-          fabDraggedMoved = false;
-          return;
+        handleEl.addEventListener("pointerdown", (e) => {
+          if (e.button !== 0) return;
+          if (ignoreSelector && e.target && e.target.closest && e.target.closest(ignoreSelector)) {
+            return;
+          }
+          dragging = true;
+          moved = false;
+          startX = e.clientX;
+          startY = e.clientY;
+          const rect = widgetEl.getBoundingClientRect();
+          originLeft = rect.left;
+          originTop = rect.top;
+          dragW = Math.max(rect.width || 0, widgetEl.offsetWidth || 0);
+          dragH = Math.max(rect.height || 0, widgetEl.offsetHeight || 0);
+          widgetEl.classList.add("is-dragging");
+          if (typeof handleEl.setPointerCapture === "function") {
+            try {
+              handleEl.setPointerCapture(e.pointerId);
+            } catch (_) {}
+          }
+        });
+
+        handleEl.addEventListener("pointermove", (e) => {
+          if (!dragging) return;
+          const dx = e.clientX - startX;
+          const dy = e.clientY - startY;
+          if (!moved && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
+            moved = true;
+          }
+          if (moved) {
+            const clamped = clampWidgetPosition(
+              widgetEl,
+              originLeft + dx,
+              originTop + dy,
+              dragW,
+              dragH
+            );
+            state.widgetPos = { x: clamped.x, y: clamped.y };
+            if (state.panelOpen) {
+              panelDragState.movedWhileOpen = true;
+              panelDragState.anchorRight = clamped.x + clamped.w / 2 > clamped.vw / 2;
+              panelDragState.anchorBottom = clamped.y + clamped.h / 2 > clamped.vh / 2;
+            }
+          }
+        });
+
+        const finishDrag = () => {
+          if (!dragging) return;
+          dragging = false;
+          widgetEl.classList.remove("is-dragging");
+          if (moved) {
+            suppressNextClick = true;
+            if (suppressTimer) clearTimeout(suppressTimer);
+            suppressTimer = setTimeout(() => {
+              suppressNextClick = false;
+              suppressTimer = null;
+            }, 80);
+            saveSetting("widgetPos", state.widgetPos);
+          }
+        };
+        handleEl.addEventListener("pointerup", finishDrag);
+        handleEl.addEventListener("pointercancel", finishDrag);
+        handleEl.addEventListener(
+          "click",
+          (e) => {
+            if (suppressNextClick) {
+              suppressNextClick = false;
+              if (suppressTimer) {
+                clearTimeout(suppressTimer);
+                suppressTimer = null;
+              }
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      }
+
+      attachFreeDrag(fabBtn);
+      fabBtn.addEventListener("click", () => {
+        setPanelOpen(true);
+      });
+      attachFreeDrag(headerEl, {
+        ignoreSelector: "#bwf-close",
+      });
+      closeBtn.onclick = (e) => {
+        e.stopPropagation();
+        setPanelOpen(false);
+      };
+
+      window.addEventListener("resize", () => {
+        if (widgetEl) positionWidgetForCurrentState(widgetEl);
+      });
+      let lastDetectedDark = detectDarkTheme();
+      const checkPageThemeChange = () => {
+        const nextDark = detectDarkTheme();
+        if (nextDark !== lastDetectedDark) {
+          lastDetectedDark = nextDark;
+          refreshAllCommentsUI();
         }
-        state.panelOpen = !state.panelOpen;
-        refreshPanelUI();
       };
-      sr.querySelector("#bwf-close").onclick = () => {
-        state.panelOpen = false;
-        refreshPanelUI();
+      try {
+        const themeObs = new MutationObserver(checkPageThemeChange);
+        const attrCfg = {
+          attributes: true,
+          attributeFilter: [
+            "class",
+            "style",
+            "data-theme",
+            "data-dark",
+            "data-color-scheme",
+            "data-darkreader-scheme",
+          ],
+        };
+        if (document.documentElement) themeObs.observe(document.documentElement, attrCfg);
+        if (document.body) themeObs.observe(document.body, attrCfg);
+      } catch (_) {}
+
+      // Threshold sliders
+      const optSlider = sr.querySelector("#bwf-th-opt");
+      const strictSlider = sr.querySelector("#bwf-th-strict");
+      const handleSliderChange = (changedWhich, persist = false) => {
+        let optPct = Number(optSlider.value);
+        let strictPct = Number(strictSlider.value);
+        if (changedWhich === "opt" && optPct > strictPct) {
+          strictPct = optPct;
+          strictSlider.value = String(strictPct);
+        } else if (changedWhich === "strict" && strictPct < optPct) {
+          optPct = strictPct;
+          optSlider.value = String(optPct);
+        }
+        state.customThresholds = engine.setCustomThresholds({
+          tau_opt: optPct / 100,
+          tau_strict: strictPct / 100,
+        });
+        if (persist) {
+          saveSetting("customThresholds", state.customThresholds);
+        }
+        applyThresholdsToAllScoresAndRefresh();
       };
+      optSlider.addEventListener("input", () => handleSliderChange("opt", false));
+      optSlider.addEventListener("change", () => handleSliderChange("opt", true));
+      strictSlider.addEventListener("input", () => handleSliderChange("strict", false));
+      strictSlider.addEventListener("change", () => handleSliderChange("strict", true));
+
+      sr.querySelector("#bwf-th-reset-btn").onclick = () => {
+        state.customThresholds = null;
+        engine.setCustomThresholds(null);
+        saveSetting("customThresholds", null);
+        applyThresholdsToAllScoresAndRefresh();
+      };
+
+      // Display mode segmented buttons
+      for (const btn of sr.querySelectorAll("[data-bwf-visual]")) {
+        btn.onclick = () => {
+          const val = btn.getAttribute("data-bwf-visual") || "tiered";
+          if (state.visualMode === val) return;
+          state.visualMode = val;
+          saveSetting("visualMode", val);
+          refreshAllCommentsUI();
+        };
+      }
+
+      // Model tier segmented buttons
+      for (const btn of sr.querySelectorAll("[data-bwf-tier]")) {
+        btn.onclick = async () => {
+          const val = btn.getAttribute("data-bwf-tier") === "compact_1k" ? "compact_1k" : DEFAULT_EDGE_TIER;
+          if (state.edgeTier === val) return;
+          state.edgeTier = val;
+          saveSetting("edgeTier", state.edgeTier);
+          refreshPanelUI();
+          await syncAllAssets(true);
+        };
+      }
 
       sr.querySelector("#bwf-sync-btn").onclick = async () => {
         await syncAllAssets(true);
       };
       sr.querySelector("#bwf-clear-cache-btn").onclick = async () => {
-        if (!confirm("确认清除缓存的规则、WASM、模型与特征库？")) return;
+        if (!confirm("确认清除缓存的规则、分词、词向量模型与分类模型？")) return;
         await clearAllAssetCaches();
       };
 
@@ -3616,7 +5806,7 @@
           if (loadedItems.length > 0) {
             alert(`已加载本地文件: ${loadedItems.join(", ")}`);
           } else {
-            alert("文件已暂存：请同时导入 tokenizer.json + model.safetensors 或 metadata.json + pool.safetensors");
+            alert("文件已暂存：词向量模型需同时导入 tokenizer.json + model.safetensors；分类模型可直接单独导入 metadata.json");
           }
         } catch (err) {
           alert(`本地文件导入失败: ${err.message}`);
@@ -3625,17 +5815,13 @@
         }
       };
 
-      for (const r of sr.querySelectorAll("input[name='bwf_update_mode']")) {
-        r.onchange = () => {
-          state.updateMode = r.value;
-          engine.updateMode = r.value;
-          saveSetting("updateMode", r.value);
-        };
-      }
-      for (const r of sr.querySelectorAll("input[name='bwf_visual_mode']")) {
-        r.onchange = () => {
-          state.visualMode = r.value;
-          saveSetting("visualMode", r.value);
+      const p2Chk = sr.querySelector("#bwf-pass2-enabled");
+      if (p2Chk) {
+        p2Chk.onchange = () => {
+          state.pass2Enabled = Boolean(p2Chk.checked);
+          engine.pass2RuntimeEnabled = state.pass2Enabled;
+          saveSetting("pass2Enabled", state.pass2Enabled);
+          reScoreAllKnownComments();
           refreshAllCommentsUI();
         };
       }
@@ -3651,7 +5837,7 @@
       sr.querySelector("#bwf-exp-json").onclick = () => exportFeedback("json");
       sr.querySelector("#bwf-exp-csv").onclick = () => exportFeedback("csv");
       sr.querySelector("#bwf-clear-pool").onclick = async () => {
-        if (!confirm("确认清空本地保存的补充样本与手动标注？")) return;
+        if (!confirm("确认清空本地保存的手动标注记录？")) return;
         await idb.clear("local_pool_store");
         engine.clearLocalPools();
         reScoreAllKnownComments();
@@ -3666,9 +5852,8 @@
     installNetworkHooks();
     if (typeof GM_registerMenuCommand === "function") {
       GM_registerMenuCommand("打开/关闭 Bilibili Whale Filter 面板", () => {
-        state.panelOpen = !state.panelOpen;
         mountControlPanel();
-        refreshPanelUI();
+        setPanelOpen(!state.panelOpen);
       });
     }
 
@@ -3704,5 +5889,13 @@
     computeAiRhetoricScore,
     isRepetitiveSpam,
     splitSubtitleChunks,
+    applyNumMask,
+    preprocessCharAtomNum,
+    computeClusterEffLen,
+    extractClusterCharSet,
+    parseMainReplyRequestMeta,
+    resolveVideoMetaFromSources,
+    parseOpaqueColorLuminance,
+    detectDarkThemeFromEnv,
   };
 });

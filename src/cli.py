@@ -5,7 +5,7 @@ Commands:
 - `build-pool`: Extract dual-view embeddings (`m2v` CPU default or `teacher`) and build FIFO pool
 - `evaluate`: Run 4-stage LOO-CV ablation, calibrate weights/threshold, and score gray comments
 - `inspect`: Inspect a live or stored Bilibili video (`--bvid BV1xxx`), listing Channel A & B hits
-- `build-userscript` (`export-assets`): Export HF Safetensors/JSONL assets and sync userscript
+- `build-userscript` (`export-assets`): Export pure-JSON HF dataset assets and sync userscript
 - `profile`: Benchmark CLI startup, I/O, POS masking, k-NN scoring, and embedding speed
 """
 
@@ -1094,11 +1094,11 @@ def cmd_inspect(args: argparse.Namespace) -> None:
 
     for c, bd, anchor_res in scored_rows[:top_n]:
         if c.label == 1 or anchor_res.label == 1:
-            channel_tag = "[bold magenta]规则命中 (通道 A)[/bold magenta]"
+            channel_tag = "[bold magenta]规则命中[/bold magenta]"
         elif bd.is_strict_ai:
-            channel_tag = "[bold red]高置信 AI (通道 B)[/bold red]"
+            channel_tag = "[bold red]高置信 AI[/bold red]"
         elif bd.is_ai:
-            channel_tag = "[bold yellow]疑似 AI (通道 B)[/bold yellow]"
+            channel_tag = "[bold yellow]疑似 AI[/bold yellow]"
         else:
             channel_tag = "[green]人类评论[/green]"
 
@@ -1459,37 +1459,51 @@ def cmd_profile(args: argparse.Namespace) -> None:
 
 def cmd_build_userscript(args: argparse.Namespace) -> None:
     timer = StageTimer("build-userscript")
-    with timer.step("校准分类器并导出数据集与油猴脚本") as step_info:
+    with timer.step("校准分类模型并导出纯 JSON 数据集与油猴脚本") as step_info:
         from scripts.build_userscript_bundle import build_userscript_bundle
 
         settings = load_settings()
         out_dir = resolve_project_path(args.output_dir)
         emb_cfg = settings.get("embedding", {})
         model_source = (
-            args.model_dir
-            or emb_cfg.get("m2v_local_dir")
-            or emb_cfg.get("m2v_model_name_or_path")
+            str(args.model_dir or "").strip()
+            or str(emb_cfg.get("m2v_local_dir") or "").strip()
+            or str(emb_cfg.get("m2v_model_name_or_path") or "").strip()
             or "bili-whale-filter/ritrieve-zh-v1-m2v"
         )
         db_path = _resolve_db_path(args, settings)
-        hf_repo = args.hf_repo or settings.get("huggingface", {}).get(
-            "dataset_repo", "bili-whale-filter/bili-whale-filter-data"
+        hf_repo = (
+            str(args.hf_repo or "").strip()
+            or str(settings.get("huggingface", {}).get("dataset_repo") or "").strip()
+            or "bili-whale-filter/bili-whale-filter-data"
         )
         res = build_userscript_bundle(
             output_dir=out_dir,
             model_dir=model_source,
             db_path=db_path,
-            pool_mode=args.pool_mode,
+            version=str(getattr(args, "version", "v0.2.0") or "v0.2.0"),
             hf_repo=hf_repo,
             push_hf=bool(args.push_hf),
             export_corpus=not getattr(args, "no_corpus", False),
+            export_compact_1k=not getattr(args, "no_compact_1k", False),
+            verified_only=not getattr(args, "include_unreviewed", False),
         )
         step_info["detail"] = (
-            f"{res['pool_mode']} ({res['pool_mb']:.2f} MiB), AUC={res['cv_metrics']['roc_auc']:.4f}"
+            f"{res['version']} (gzip {res['metadata_gzip_kb']:.1f} KB), "
+            f"PR-AUC={res['cv_metrics']['pr_auc']:.4f}"
         )
 
     m = res["cv_metrics"]
-    th = res["thresholds"]
+    p1_m = m["pass1_oof"]
+    fid = m["pass1_calcv_fidelity"]
+    th1 = res["pass1_thresholds"]
+    th2 = res["thresholds"]
+    compact_line = (
+        f"• 轻量版 JSON: [bold cyan]{res['compact_metadata_path']}[/bold cyan] "
+        f"(词表 {res['compact_ngram_vocab_size']} · gzip [bold]{res['compact_metadata_gzip_kb']:.1f} KB[/bold])\n"
+        if res.get("compact_metadata_path")
+        else ""
+    )
     corpus_line = (
         f"• 脱敏语料: [bold cyan]{res['corpus_jsonl_path']}[/bold cyan] ({res['corpus_rows']} 条)\n"
         if res.get("corpus_jsonl_path")
@@ -1500,19 +1514,23 @@ def cmd_build_userscript(args: argparse.Namespace) -> None:
         if res.get("hf_pushed")
         else ""
     )
+    sample_scope = "仅人工复核样本" if res["verified_only"] else "全量标注样本"
     console.print(
         Panel.fit(
-            f"• 特征池 Safetensors: [bold cyan]{res['pool_safetensors_path']}[/bold cyan] "
-            f"([bold]{res['pool_mb']:.2f} MiB[/bold], 模式={res['pool_mode']})\n"
-            f"• 元数据: [bold cyan]{res['metadata_path']}[/bold cyan]\n"
+            f"• 标准版 JSON: [bold cyan]{res['metadata_path']}[/bold cyan] "
+            f"(词表 {res['ngram_vocab_size']} · gzip [bold]{res['metadata_gzip_kb']:.1f} KB[/bold] · `{res['version']}`)\n"
+            f"{compact_line}"
             f"{corpus_line}"
             f"{hf_line}"
             f"• 油猴脚本: {'[bold green]已同步至 dist/bili-whale-filter.user.js[/bold green]' if res['userscript_synced'] else '[yellow]未找到 userscript/bili-whale-filter.user.js[/yellow]'}\n"
-            f"• 语料名词表: {res['corpus_nouns_count']} 词 | 校准样本: {m['n_samples']} 条 (AI {m['n_pos']} / 人类 {m['n_neg']})\n"
-            f"• Stage-1 5折 OOF: [bold green]AUC={m['roc_auc']:.4f}[/bold green] | F1={m['f1']:.4f} | Acc={m['accuracy']*100:.2f}% | FPR={m['fpr']*100:.2f}%\n"
-            f"• Stage-2 字幕复核: [bold cyan]AUC={m['stage2_roc_auc']:.4f}[/bold cyan] | F1={m['stage2_f1']:.4f} | FPR={m['stage2_fpr']*100:.2f}%\n"
-            f"• 概率阈值: tau_low={th['tau_low']} | tau_opt={th['tau_opt']} | tau_strict={th['tau_strict']}",
-            title="构建完成",
+            f"• 训练数据 ({sample_scope}): {res['n_videos']} 视频 · {m['n_samples']} 条 (AI {m['n_pos']} / 人类 {m['n_neg']}) · 同页评论池 {res['pool_total_comments']} 条\n"
+            f"• 单条初筛 5折交叉验证: [bold green]PR-AUC={p1_m['pr_auc']:.4f}[/bold green] | R@FPR≤2%={p1_m['rec_fpr2']*100:.2f}% | "
+            f"折合差异 ΔPR={fid['pr_auc_diff']:.4f}, ΔR={fid['rec_fpr2_diff_pp']:.2f}pp\n"
+            f"• 同页聚合复判 5折交叉验证: [bold cyan]PR-AUC={m['pr_auc']:.4f}[/bold cyan] | "
+            f"按热度 R@2%={m['pass2_oof_like']['rec_fpr2']*100:.2f}% | 按时间 R@2%={m['pass2_oof_ctime']['rec_fpr2']*100:.2f}%\n"
+            f"• 初筛阈值: tau_low={th1['tau_low']} | tau_opt={th1['tau_opt']} | tau_strict={th1['tau_strict']}\n"
+            f"• 复判阈值: tau_low={th2['tau_low']} | tau_opt={th2['tau_opt']} | tau_strict={th2['tau_strict']}",
+            title="分类模型与油猴包构建完成",
         )
     )
     timer.print_summary()
@@ -1808,7 +1826,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bu = sub.add_parser(
         "build-userscript",
         aliases=["export-assets"],
-        help="校准分类器并导出 Hugging Face 数据集 (`pool.safetensors` / `metadata.json` / `corpus.jsonl`) 与油猴脚本",
+        help="校准分类模型并导出纯 JSON 数据集 (`metadata.json` / `metadata_compact_1k.json` / `corpus.jsonl`) 与油猴脚本",
     )
     _add_db_args(p_bu)
     p_bu.add_argument(
@@ -1822,10 +1840,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Model2Vec 模型路径或 HF Repo ID (默认读取 settings 中的 m2v 配置)",
     )
     p_bu.add_argument(
-        "--pool-mode",
-        choices=["full_int8", "proto_f32"],
-        default="full_int8",
-        help="特征池导出格式: full_int8 (默认全量 int8) 或 proto_f32 (32 簇原型)",
+        "--version",
+        default="v0.2.0",
+        help="导出的数据集版本号 (默认: v0.2.0)",
     )
     p_bu.add_argument(
         "--hf-repo",
@@ -1840,7 +1857,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bu.add_argument(
         "--no-corpus",
         action="store_true",
-        help="仅导出 `pool.safetensors` 与 `metadata.json`，跳过脱敏语料 `corpus.jsonl`",
+        help="仅导出模型 JSON，跳过脱敏语料 `corpus.jsonl`",
+    )
+    p_bu.add_argument(
+        "--no-compact-1k",
+        action="store_true",
+        help="跳过导出轻量 1K 档位 `metadata_compact_1k.json`",
+    )
+    p_bu.add_argument(
+        "--include-unreviewed",
+        action="store_true",
+        help="同时纳入未人工复核的自动标注样本 (`reviewed=0`)；默认严格仅用 `reviewed=1`",
     )
     p_bu.set_defaults(func=cmd_build_userscript)
 
