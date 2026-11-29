@@ -261,8 +261,10 @@ def test_fifo_pool_and_ablation_pipeline(tmp_path: Path) -> None:
     )
     pool.save()
 
-    # Run 4-Stage Ablation Evaluator
-    evaluator = AblationEvaluator(pool=pool, top_k=5, alpha=0.85)
+    # Run 4-Stage Ablation Evaluator (default top_k == 5, max_neighbors_per_video == 2)
+    evaluator = AblationEvaluator(pool=pool, alpha=0.85)
+    assert evaluator.top_k == 5
+    assert evaluator.max_neighbors_per_video == 2
     results = evaluator.run_ablation_suite(update_pool_calibration=True)
     assert len(results) == 4
     full_res = results[-1]
@@ -271,6 +273,8 @@ def test_fifo_pool_and_ablation_pipeline(tmp_path: Path) -> None:
 
     # Test Scorer with and without subtitles (graceful degradation)
     scorer = ContrastiveKNNScorer(pool=pool, det_cfg=settings.get("detector", {}))
+    assert scorer.top_k == 5
+    assert scorer.max_neighbors_per_video == 2
     bd_with_sub = scorer.score_single(
         struct_vec=pos_struct[0],
         features=pos_meta[0]["features"],
@@ -856,6 +860,292 @@ def test_load_settings_requires_config_file_without_example_fallback(
     assert "settings.example.yaml" in captured.out
 
 
+def test_per_video_pool_cap_author_diversity_and_cli_build_pool(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import sys
+
+    from safetensors.numpy import save_file
+
+    import src.cli as cli_mod
+    import src.config as config_mod
+    from src.detector.vector_pool import (
+        DynamicDualVectorPool,
+        resolve_per_video_limits,
+        select_balanced_comments_per_video,
+    )
+    from src.storage import CommentRecord, StorageDB, VideoRecord
+
+    # 1. Selection prioritizes reviewed=1, then round-robins across authors (mid)
+    items = [
+        # Author 101 has 3 unreviewed comments with huge likes
+        CommentRecord(rpid=1, bvid="BV1A", aid=1, mid=101, uname="spam_bot", user_level=2, like_count=500, ctime=100, raw_content="u1", reviewed=0, label=1),
+        CommentRecord(rpid=2, bvid="BV1A", aid=1, mid=101, uname="spam_bot", user_level=2, like_count=400, ctime=101, raw_content="u2", reviewed=0, label=1),
+        CommentRecord(rpid=3, bvid="BV1A", aid=1, mid=101, uname="spam_bot", user_level=2, like_count=300, ctime=102, raw_content="u3", reviewed=0, label=1),
+        # Author 102 has 2 reviewed=1 comments with modest likes
+        CommentRecord(rpid=4, bvid="BV1A", aid=1, mid=102, uname="rev_bot_a", user_level=2, like_count=5, ctime=103, raw_content="r1", reviewed=1, label=1),
+        CommentRecord(rpid=5, bvid="BV1A", aid=1, mid=102, uname="rev_bot_a", user_level=2, like_count=1, ctime=104, raw_content="r2", reviewed=1, label=1),
+        # Author 103 has 1 unreviewed comment with low likes
+        CommentRecord(rpid=6, bvid="BV1A", aid=1, mid=103, uname="other_bot", user_level=2, like_count=10, ctime=105, raw_content="o1", reviewed=0, label=1),
+        # Author 104 has 1 reviewed=1 comment with 0 likes
+        CommentRecord(rpid=7, bvid="BV1A", aid=1, mid=104, uname="rev_bot_b", user_level=2, like_count=0, ctime=106, raw_content="r3", reviewed=1, label=1),
+    ]
+    picked = select_balanced_comments_per_video(items, max_per_video=4)
+    picked_rpids = [c.rpid for c in picked]
+    # Tier reviewed=1 takes all 3 (rpids 4, 5, 7); remaining 1 slot goes to top unreviewed author (rpid 1), preserving input order
+    assert picked_rpids == [1, 4, 5, 7]
+
+    # When 5 slots allowed, author 103 (0 previous picks) beats author 101's 2nd comment (400 likes)
+    picked5 = select_balanced_comments_per_video(items, max_per_video=5)
+    assert [c.rpid for c in picked5] == [1, 4, 5, 6, 7]
+
+    # 2. DynamicDualVectorPool._fifo_merge enforces per-video cap across incremental pushes
+    rng = np.random.default_rng(7)
+    dim = 16
+    pool = DynamicDualVectorPool(
+        store_dir=tmp_path / "inc_pool",
+        capacity=10,
+        dim=dim,
+        max_pos_per_video=3,
+        max_neg_per_video=2,
+    )
+    vecs1 = rng.normal(0, 1, size=(5, dim)).astype(np.float32)
+    meta1 = [
+        {"rpid": 100 + i, "bvid": "BV1Cap", "mid": 200 + i, "uname": f"u{i}", "like_count": i, "ctime": i, "reviewed": 0, "clean_content": f"c{i}", "masked_content": f"c{i}"}
+        for i in range(5)
+    ]
+    pool.push_positive_batch(vecs1, vecs1, meta1)
+    assert pool.pos_size == 3
+    assert {m["rpid"] for m in pool.pos_meta} == {102, 103, 104}
+
+    # Incremental push of 2 reviewed=1 items for the same BV1Cap replaces older unreviewed items
+    vecs2 = rng.normal(0, 1, size=(2, dim)).astype(np.float32)
+    meta2 = [
+        {"rpid": 201, "bvid": "BV1Cap", "mid": 301, "uname": "r1", "like_count": 0, "ctime": 10, "reviewed": 1, "clean_content": "cr1", "masked_content": "cr1"},
+        {"rpid": 202, "bvid": "BV1Cap", "mid": 302, "uname": "r2", "like_count": 0, "ctime": 11, "reviewed": 1, "clean_content": "cr2", "masked_content": "cr2"},
+    ]
+    pool.push_positive_batch(vecs2, vecs2, meta2)
+    assert pool.pos_size == 3
+    assert {m["rpid"] for m in pool.pos_meta} == {104, 201, 202}
+    assert resolve_per_video_limits({"max_pos_per_video": 0, "max_neg_per_video": None}) == (None, None)
+
+    # 3. End-to-end `cmd_build_pool`: per-video cap + newest-video FIFO retention + full DB feature writeback
+    m2v_dir = tmp_path / "m2v"
+    m2v_dir.mkdir()
+    m2v_dim = 16
+    vocab = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "总": 4, "结": 5, "哈": 6}
+    save_file({"embeddings": rng.normal(0, 1, size=(len(vocab), m2v_dim)).astype(np.float16)}, str(m2v_dir / "model.safetensors"))
+    (m2v_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "normalizer": {
+                    "type": "BertNormalizer",
+                    "clean_text": True,
+                    "handle_chinese_chars": True,
+                    "strip_accents": None,
+                    "lowercase": True,
+                },
+                "pre_tokenizer": {"type": "BertPreTokenizer"},
+                "model": {
+                    "type": "WordPiece",
+                    "unk_token": "[UNK]",
+                    "continuing_subword_prefix": "##",
+                    "max_input_chars_per_word": 100,
+                    "vocab": vocab,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (m2v_dir / "config.json").write_text(
+        json.dumps({"model_type": "model2vec", "hidden_dim": m2v_dim, "normalize": True}),
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "cli_cap.db"
+    store_root = tmp_path / "vec_root"
+    db = StorageDB(db_path)
+    db.upsert_video(VideoRecord(bvid="BV1OldMega", aid=1, title="老热门视频", crawled_at=100, infected=True))
+    db.upsert_video(VideoRecord(bvid="BV1MidVid", aid=2, title="中期视频", crawled_at=200, infected=True))
+    db.upsert_video(VideoRecord(bvid="BV1NewVid", aid=3, title="最新视频", crawled_at=300, infected=True))
+
+    db_comments: list[CommentRecord] = []
+    # BV1OldMega: 8 pos (mix same mid), 8 neg, 2 gray
+    for i in range(8):
+        db_comments.append(CommentRecord(rpid=1000 + i, bvid="BV1OldMega", aid=1, mid=500 + (i % 3), uname=f"ai_old_{i%3}", user_level=2, like_count=i, ctime=1000 + i, raw_content=f"总结一下老视频要点第{i}条，逻辑非常清晰。", label=1, reviewed=1 if i == 0 else 0))
+        db_comments.append(CommentRecord(rpid=2000 + i, bvid="BV1OldMega", aid=1, mid=600 + i, uname=f"hum_old_{i}", user_level=6, like_count=i * 10, ctime=2000 + i, raw_content=f"哈哈哈哈老视频第{i}条太真实了吧", label=0))
+    for i in range(2):
+        db_comments.append(CommentRecord(rpid=3000 + i, bvid="BV1OldMega", aid=1, mid=700 + i, uname=f"gray_{i}", user_level=3, like_count=0, ctime=3000 + i, raw_content=f"未标注测试评论第{i}条看看效果", label=-1))
+    # BV1MidVid & BV1NewVid: 3 pos, 3 neg each
+    for vid_idx, (bv, aid, base_t) in enumerate([("BV1MidVid", 2, 4000), ("BV1NewVid", 3, 5000)]):
+        for i in range(3):
+            db_comments.append(CommentRecord(rpid=base_t + 100 + i, bvid=bv, aid=aid, mid=800 + vid_idx * 10 + i, uname=f"ai_{bv}_{i}", user_level=2, like_count=i, ctime=base_t + i, raw_content=f"总结{bv}核心逻辑清晰干货满满第{i}条", label=1))
+            db_comments.append(CommentRecord(rpid=base_t + 200 + i, bvid=bv, aid=aid, mid=900 + vid_idx * 10 + i, uname=f"hum_{bv}_{i}", user_level=6, like_count=i + 5, ctime=base_t + 50 + i, raw_content=f"真牛啊{bv}这段笑死我了第{i}条", label=0))
+    db.upsert_comments(db_comments)
+
+    cfg_path = tmp_path / "settings.yaml"
+    cfg_path.write_text(
+        f"""
+embedding:
+  backend: "m2v"
+  m2v_local_dir: "{m2v_dir.as_posix()}"
+  m2v_dim: {m2v_dim}
+detector:
+  pool_capacity: 7
+  max_pos_per_video: 3
+  max_neg_per_video: 3
+storage:
+  db_path: "{db_path.as_posix()}"
+  vector_store_dir: "{store_root.as_posix()}"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_mod, "DEFAULT_SETTINGS_PATH", cfg_path)
+    monkeypatch.setattr(sys, "argv", ["bili-whale-filter", "build-pool"])
+    cli_mod.main()
+
+    built_pool = cli_mod.get_pool(config_mod.load_settings())
+    # Total eligible pos = 3 (OldMega) + 3 (Mid) + 3 (New) = 9; capacity=7 keeps newest 7 -> all 3 New + 3 Mid + 1 OldMega
+    assert built_pool.pos_size == 7
+    assert built_pool.neg_size == 7
+    pos_bvids = [m["bvid"] for m in built_pool.pos_meta]
+    neg_bvids = [m["bvid"] for m in built_pool.neg_meta]
+    assert pos_bvids.count("BV1NewVid") == 3
+    assert pos_bvids.count("BV1MidVid") == 3
+    assert pos_bvids.count("BV1OldMega") == 1
+    assert neg_bvids.count("BV1NewVid") == 3
+    assert neg_bvids.count("BV1MidVid") == 3
+    assert neg_bvids.count("BV1OldMega") == 1
+    # Gray comments remain uncapped
+    assert len(built_pool.gray_meta) == 2
+    # All DB comments (including unselected excess) still received updated features_json
+    all_after = db.get_comments(exclude_discarded=True)
+    assert all("s_meta" in c.features for c in all_after)
+
+    # Re-run with higher pool_capacity=20 to verify per-video cap and shrinkage eviction directly
+    cfg_path.write_text(
+        f"""
+embedding:
+  backend: "m2v"
+  m2v_local_dir: "{m2v_dir.as_posix()}"
+  m2v_dim: {m2v_dim}
+detector:
+  pool_capacity: 20
+  max_pos_per_video: 3
+  max_neg_per_video: 3
+storage:
+  db_path: "{db_path.as_posix()}"
+  vector_store_dir: "{store_root.as_posix()}"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["bili-whale-filter", "build-pool"])
+    cli_mod.main()
+    built_pool_20 = cli_mod.get_pool(config_mod.load_settings())
+    assert built_pool_20.pos_size == 9
+    assert [m["bvid"] for m in built_pool_20.pos_meta].count("BV1OldMega") == 3
+
+    # Tighter CLI override `--max-pos-per-video 2` evicts the 3rd OldMega entry from existing pool
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bili-whale-filter", "build-pool", "--max-pos-per-video", "2", "--max-neg-per-video", "2"],
+    )
+    cli_mod.main()
+    built_pool_2 = cli_mod.get_pool(config_mod.load_settings())
+    assert built_pool_2.pos_size == 6
+    assert built_pool_2.neg_size == 6
+    assert [m["bvid"] for m in built_pool_2.pos_meta].count("BV1OldMega") == 2
+    assert [m["bvid"] for m in built_pool_2.pos_meta].count("BV1NewVid") == 2
+    assert [m["bvid"] for m in built_pool_2.pos_meta].count("BV1MidVid") == 2
+
+
+def test_knn_max_neighbors_per_video_limit(tmp_path: Path) -> None:
+    from src.detector.evaluator import AblationEvaluator
+    from src.detector.knn_scorer import ContrastiveKNNScorer
+    from src.detector.vector_pool import (
+        DynamicDualVectorPool,
+        resolve_max_neighbors_per_video,
+        topk_mean_from_sim_matrix,
+    )
+
+    # 1. Direct matrix helper: BV1A has 4 top scores, BV1B has 3 lower scores; k=4 with cap=2 takes 2 from BV1A + 2 from BV1B
+    sims = np.array([[0.95, 0.94, 0.93, 0.92, 0.70, 0.60, 0.50]], dtype=np.float32)
+    bvids = ["BV1A", "BV1A", "BV1A", "BV1A", "BV1B", "BV1B", "BV1B"]
+
+    capped_mean, capped_idx = topk_mean_from_sim_matrix(
+        sims, k=4, pool_bvids=bvids, max_per_video=2, return_top_indices=4
+    )
+    assert capped_idx == [[0, 1, 4, 5]]
+    assert np.isclose(capped_mean[0], (0.95 + 0.94 + 0.70 + 0.60) / 4.0, atol=1e-5)
+
+    # Strict cap without backfill when fewer distinct videos exist than k
+    only_one_vid = np.array([[0.90, 0.80, 0.70]], dtype=np.float32)
+    strict_mean, strict_idx = topk_mean_from_sim_matrix(
+        only_one_vid, k=5, pool_bvids=["BV1A", "BV1A", "BV1A"], max_per_video=2, return_top_indices=5
+    )
+    assert strict_idx == [[0, 1]]
+    assert np.isclose(strict_mean[0], 0.85, atol=1e-5)
+
+    # 0 or None disables per-video neighbor cap
+    uncapped_mean, _ = topk_mean_from_sim_matrix(sims, k=4, pool_bvids=bvids, max_per_video=0)
+    assert np.isclose(uncapped_mean[0], (0.95 + 0.94 + 0.93 + 0.92) / 4.0, atol=1e-5)
+
+    assert resolve_max_neighbors_per_video({}) == 2
+    assert resolve_max_neighbors_per_video({"max_neighbors_per_video": 0}) is None
+    assert resolve_max_neighbors_per_video({"max_neighbors_per_video": 3}, {"max_neighbors_per_video": 2}) == 2
+
+    # 2. End-to-end ContrastiveKNNScorer (single & batch parity) and AblationEvaluator respect cap=2
+    dim = 16
+    pool = DynamicDualVectorPool(store_dir=tmp_path / "nbr_cap_pool", capacity=20, dim=dim)
+    # Construct orthogonal directions after mean centering: query aligns most with BV1Dom (4 copies), next with BV1Alt (3 copies)
+    base_pos = np.zeros((7, dim), dtype=np.float32)
+    for i in range(4):
+        base_pos[i, 0] = 1.0
+        base_pos[i, 1] = 0.05 * (4 - i)
+    for i in range(4, 7):
+        base_pos[i, 2] = 1.0
+        base_pos[i, 0] = 0.4
+        base_pos[i, 3] = 0.05 * (7 - i)
+    base_pos /= np.linalg.norm(base_pos, axis=1, keepdims=True)
+
+    base_neg = np.zeros((4, dim), dtype=np.float32)
+    for i in range(4):
+        base_neg[i, 4 + i] = 1.0
+    pos_meta = [
+        {"rpid": i + 1, "bvid": "BV1Dom" if i < 4 else "BV1Alt", "uname": f"p{i}", "clean_content": "c", "masked_content": "m", "features": {"has_subtitle": 0.0}}
+        for i in range(7)
+    ]
+    neg_meta = [
+        {"rpid": 100 + i, "bvid": f"BV1Neg{i // 2}", "uname": f"n{i}", "clean_content": "c", "masked_content": "m", "features": {"has_subtitle": 0.0}}
+        for i in range(4)
+    ]
+    pool.push_positive_batch(base_pos, base_pos, pos_meta)
+    pool.push_negative_batch(base_neg, base_neg, neg_meta)
+
+    ev = AblationEvaluator(pool=pool, top_k=4, alpha=0.85, max_neighbors_per_video=2)
+    ev.run_ablation_suite(update_pool_calibration=True)
+    assert pool.calibrated_params["max_neighbors_per_video"] == 2
+
+    q_vec = base_pos[0].copy()
+    scorer_capped = ContrastiveKNNScorer(pool=pool, det_cfg={"top_k": 4, "max_neighbors_per_video": 2})
+    bd_capped_single = scorer_capped.score_single(q_vec, {"has_subtitle": 0.0}, rpid=9999)
+    bd_capped_batch = scorer_capped.score_batch(q_vec[None, :], None, [{"has_subtitle": 0.0}], [9999], return_neighbors=True)[0]
+    assert bd_capped_single.sim_pos == bd_capped_batch.sim_pos
+    assert bd_capped_single.final_score == bd_capped_batch.final_score
+    # Nearest 3 returned samples must contain at most 2 from BV1Dom and include BV1Alt
+    dom_count = sum(1 for n in bd_capped_single.nearest_pos_samples if n["bvid"] == "BV1Dom")
+    assert dom_count == 2
+    assert any(n["bvid"] == "BV1Alt" for n in bd_capped_single.nearest_pos_samples)
+
+    # Compare against uncapped scorer (same top_k=4, max_neighbors_per_video=0): uncapped takes all 4 from BV1Dom, yielding higher sim_pos
+    pool.calibrated_params["max_neighbors_per_video"] = 0
+    scorer_uncapped = ContrastiveKNNScorer(pool=pool, det_cfg={"top_k": 4, "max_neighbors_per_video": 0})
+    bd_uncapped = scorer_uncapped.score_single(q_vec, {"has_subtitle": 0.0}, rpid=9999)
+    assert all(n["bvid"] == "BV1Dom" for n in bd_uncapped.nearest_pos_samples)
+    assert bd_uncapped.sim_pos > bd_capped_single.sim_pos
+
+
 def test_empty_string_config_fallback_and_configurable_rules(tmp_path: Path) -> None:
     """Verify M-01 empty-string fallbacks, W-01 externalized rules, and M-02 distillation inspection."""
     from scripts.distill_model import inspect_sentence_transformer_pipeline
@@ -941,8 +1231,6 @@ def test_empty_string_config_fallback_and_configurable_rules(tmp_path: Path) -> 
     assert auto_m2 is dense_tr.auto_model
     assert proj_mods2 == [dense_mod]
     assert pool_mode2 == "mean"
-
-
 
 
 

@@ -2,13 +2,243 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
+
+T = TypeVar("T")
+DEFAULT_MAX_PER_VIDEO = 10
+DEFAULT_MAX_NEIGHBORS_PER_VIDEO = 2
+
+
+def normalize_per_video_limit(value: int | None) -> int | None:
+    """Normalize a per-video sample limit (`<= 0` or `None` disables capping)."""
+    if value is None:
+        return None
+    limit = int(value)
+    return limit if limit > 0 else None
+
+
+def resolve_config_limit(
+    det_cfg: dict[str, Any] | None,
+    cfg_key: str,
+    override: int | None = None,
+    default_limit: int | None = None,
+) -> int | None:
+    """Resolve an optional positive integer cap from override, config dict, or default."""
+    if override is not None:
+        return normalize_per_video_limit(override)
+    cfg = det_cfg or {}
+    if cfg_key in cfg:
+        return normalize_per_video_limit(cfg[cfg_key])
+    return normalize_per_video_limit(default_limit)
+
+
+def resolve_per_video_limits(
+    det_cfg: dict[str, Any] | None = None,
+    max_pos_override: int | None = None,
+    max_neg_override: int | None = None,
+    default_limit: int | None = DEFAULT_MAX_PER_VIDEO,
+) -> tuple[int | None, int | None]:
+    """Resolve `(max_pos_per_video, max_neg_per_video)` from overrides and detector config."""
+    return (
+        resolve_config_limit(det_cfg, "max_pos_per_video", max_pos_override, default_limit),
+        resolve_config_limit(det_cfg, "max_neg_per_video", max_neg_override, default_limit),
+    )
+
+
+def resolve_max_neighbors_per_video(
+    det_cfg: dict[str, Any] | None = None,
+    cal_params: dict[str, Any] | None = None,
+    default_limit: int | None = DEFAULT_MAX_NEIGHBORS_PER_VIDEO,
+) -> int | None:
+    """Resolve per-video k-NN neighbor cap preferring calibrated params, then config, then default."""
+    cal = cal_params or {}
+    if "max_neighbors_per_video" in cal:
+        return normalize_per_video_limit(cal["max_neighbors_per_video"])
+    return resolve_config_limit(det_cfg, "max_neighbors_per_video", default_limit=default_limit)
+
+
+def _item_field(item: Any, name: str, default: Any = None) -> Any:
+    if isinstance(item, dict):
+        return item.get(name, default)
+    return getattr(item, name, default)
+
+
+def _author_key(item: Any, index: int) -> str:
+    mid = _item_field(item, "mid", None)
+    if mid not in (None, "", 0, "0"):
+        try:
+            mid_int = int(mid)
+            if mid_int > 0:
+                return f"mid:{mid_int}"
+        except (TypeError, ValueError):
+            pass
+    uname = str(_item_field(item, "uname", "") or "").strip()
+    if uname:
+        return f"uname:{uname}"
+    rpid = _item_field(item, "rpid", None)
+    if rpid not in (None, ""):
+        return f"rpid:{rpid}"
+    return f"idx:{index}"
+
+
+def _priority_tuple(item: Any, index: int) -> tuple[int, int, int, int]:
+    like_count = int(_item_field(item, "like_count", 0) or 0)
+    ctime = int(_item_field(item, "ctime", 0) or 0)
+    rpid = int(_item_field(item, "rpid", 0) or 0)
+    return (like_count, ctime, index, rpid)
+
+
+def _select_from_video_group(
+    items: Sequence[Any],
+    indices: list[int],
+    max_per_video: int,
+) -> list[int]:
+    """Select up to `max_per_video` indices: reviewed first, then round-robin by author."""
+    reviewed_indices = [
+        i for i in indices if int(_item_field(items[i], "reviewed", 0) or 0) == 1
+    ]
+    unreviewed_indices = [
+        i for i in indices if int(_item_field(items[i], "reviewed", 0) or 0) != 1
+    ]
+
+    def _make_heap_item(picks: int, idx: int, akey: str) -> tuple[int, int, int, int, int, str]:
+        lk, ct, pos, rp = _priority_tuple(items[idx], idx)
+        return (picks, -lk, -ct, -pos, -rp, akey)
+
+    selected: list[int] = []
+    author_picks: dict[str, int] = {}
+
+    for tier_indices in (reviewed_indices, unreviewed_indices):
+        if len(selected) >= max_per_video:
+            break
+        if not tier_indices:
+            continue
+
+        by_author: dict[str, list[int]] = {}
+        for i in tier_indices:
+            by_author.setdefault(_author_key(items[i], i), []).append(i)
+
+        heap: list[tuple[int, int, int, int, int, str]] = []
+        for akey, a_idxs in by_author.items():
+            # Sort ascending so `.pop()` yields highest-priority item in O(1)
+            a_idxs.sort(key=lambda idx: _priority_tuple(items[idx], idx))
+            heapq.heappush(heap, _make_heap_item(author_picks.get(akey, 0), a_idxs[-1], akey))
+
+        while heap and len(selected) < max_per_video:
+            picks, _, _, _, _, akey = heapq.heappop(heap)
+            chosen_i = by_author[akey].pop()
+            selected.append(chosen_i)
+            new_picks = picks + 1
+            author_picks[akey] = new_picks
+            if by_author[akey]:
+                heapq.heappush(heap, _make_heap_item(new_picks, by_author[akey][-1], akey))
+
+    return selected
+
+
+def select_balanced_indices_per_video(
+    items: Sequence[Any],
+    max_per_video: int | None,
+) -> list[int]:
+    """Return surviving indices preserving input order after per-video quota capping."""
+    limit = normalize_per_video_limit(max_per_video)
+    if limit is None or len(items) <= 1:
+        return list(range(len(items)))
+
+    kept: set[int] = set()
+    by_bvid: dict[str, list[int]] = {}
+    for idx, item in enumerate(items):
+        bvid = str(_item_field(item, "bvid", "") or "").strip()
+        if not bvid:
+            kept.add(idx)
+        else:
+            by_bvid.setdefault(bvid, []).append(idx)
+
+    for idxs in by_bvid.values():
+        if len(idxs) <= limit:
+            kept.update(idxs)
+        else:
+            kept.update(_select_from_video_group(items, idxs, limit))
+
+    return [i for i in range(len(items)) if i in kept]
+
+
+def select_balanced_comments_per_video(
+    comments: Sequence[T],
+    max_per_video: int | None,
+) -> list[T]:
+    """Filter comments so each video contributes at most `max_per_video` entries."""
+    keep_indices = select_balanced_indices_per_video(comments, max_per_video)
+    return [comments[i] for i in keep_indices]
+
+
+def topk_mean_from_sim_matrix(
+    sims_mat: np.ndarray,
+    k: int,
+    pool_bvids: Sequence[str] | None = None,
+    max_per_video: int | None = None,
+    return_top_indices: int = 0,
+) -> tuple[np.ndarray, list[list[int]]]:
+    """Compute per-row Top-K mean similarities (ignoring `<= -1.5`), optionally capped per video."""
+    n_q, n_p = sims_mat.shape if sims_mat.ndim == 2 else (0, 0)
+    if n_q == 0 or n_p == 0:
+        return np.zeros(n_q, dtype=np.float32), [[] for _ in range(n_q)]
+
+    eff_k = max(1, int(k))
+    limit = normalize_per_video_limit(max_per_video)
+    want_indices = int(return_top_indices)
+
+    if limit is None and want_indices <= 0:
+        valid_mask = sims_mat > -1.5
+        valid_counts = np.sum(valid_mask, axis=1)
+        min_valid = int(np.min(valid_counts))
+        if eff_k < n_p and min_valid >= eff_k:
+            part = np.partition(sims_mat, n_p - eff_k, axis=1)[:, -eff_k:]
+            return part.mean(axis=1).astype(np.float32), []
+        if eff_k >= n_p or int(np.max(valid_counts)) <= eff_k:
+            valid_sum = np.sum(np.where(valid_mask, sims_mat, 0.0), axis=1)
+            mean_sims = (valid_sum / np.maximum(1, valid_counts)).astype(np.float32)
+            return mean_sims, []
+
+    bvids = [str(b or "").strip() for b in pool_bvids] if pool_bvids is not None else None
+    order = np.argsort(-sims_mat, axis=1, kind="mergesort")
+    mean_sims = np.zeros(n_q, dtype=np.float32)
+    top_indices: list[list[int]] = [[] for _ in range(n_q)] if want_indices > 0 else []
+
+    for row_idx in range(n_q):
+        counts: dict[str, int] = {}
+        picked_vals: list[float] = []
+        picked_cols: list[int] = []
+        for col_raw in order[row_idx]:
+            col = int(col_raw)
+            val = float(sims_mat[row_idx, col])
+            if val <= -1.5:
+                break
+            if limit is not None and bvids is not None and col < len(bvids):
+                bv = bvids[col]
+                if bv:
+                    cnt = counts.get(bv, 0)
+                    if cnt >= limit:
+                        continue
+                    counts[bv] = cnt + 1
+            picked_vals.append(val)
+            if want_indices > 0 and len(picked_cols) < want_indices:
+                picked_cols.append(col)
+            if len(picked_vals) >= eff_k:
+                break
+        mean_sims[row_idx] = float(np.mean(picked_vals)) if picked_vals else 0.0
+        if want_indices > 0:
+            top_indices[row_idx] = picked_cols
+
+    return mean_sims, top_indices
 
 
 @dataclass
@@ -29,12 +259,16 @@ class DynamicDualVectorPool:
         capacity: int = 500,
         dim: int | None = None,
         drift_threshold: float = 0.15,
+        max_pos_per_video: int | None = None,
+        max_neg_per_video: int | None = None,
     ) -> None:
         self.store_dir = Path(store_dir)
         self.store_dir.mkdir(parents=True, exist_ok=True)
         self.capacity = int(capacity)
         self.dim = int(dim or 0)
         self.drift_threshold = float(drift_threshold)
+        self.max_pos_per_video = normalize_per_video_limit(max_pos_per_video)
+        self.max_neg_per_video = normalize_per_video_limit(max_neg_per_video)
 
         self.pos_struct: np.ndarray = np.zeros((0, self.dim), dtype=np.float32)
         self.neg_struct: np.ndarray = np.zeros((0, self.dim), dtype=np.float32)
@@ -294,6 +528,12 @@ class DynamicDualVectorPool:
     ) -> DriftReport:
         """Push new Channel A positive samples into the FIFO ring and return a drift report."""
         self._sync_dim(struct_vecs)
+        if self.max_pos_per_video is not None and len(meta_items) > self.max_pos_per_video:
+            keep_in = select_balanced_indices_per_video(meta_items, self.max_pos_per_video)
+            if len(keep_in) < len(meta_items):
+                struct_vecs = struct_vecs[keep_in]
+                content_vecs = content_vecs[keep_in]
+                meta_items = [meta_items[i] for i in keep_in]
         drift_report = self.check_drift(struct_vecs)
         self.pos_struct, self.pos_content, self.pos_meta = self._fifo_merge(
             self.pos_struct,
@@ -303,6 +543,7 @@ class DynamicDualVectorPool:
             content_vecs,
             meta_items,
             self.capacity,
+            max_per_video=self.max_pos_per_video,
         )
         if len(self.pos_struct) > 0:
             self.baseline_centroid = self._compute_centroid(self.pos_struct)
@@ -324,6 +565,7 @@ class DynamicDualVectorPool:
             content_vecs,
             meta_items,
             self.capacity,
+            max_per_video=self.max_neg_per_video,
         )
 
     def save(self) -> None:
@@ -338,6 +580,8 @@ class DynamicDualVectorPool:
         payload = {
             "updated_at": int(time.time()),
             "capacity": self.capacity,
+            "max_pos_per_video": self.max_pos_per_video,
+            "max_neg_per_video": self.max_neg_per_video,
             "dim": self.dim,
             "pos_count": len(self.pos_meta),
             "neg_count": len(self.neg_meta),
@@ -483,6 +727,7 @@ class DynamicDualVectorPool:
         new_c: np.ndarray,
         new_m: list[dict[str, Any]],
         capacity: int,
+        max_per_video: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
         if len(new_m) == 0:
             return old_s, old_c, old_m
@@ -507,6 +752,15 @@ class DynamicDualVectorPool:
         merged_s = np.vstack([filt_s, new_s]) if len(filt_s) > 0 else new_s
         merged_c = np.vstack([filt_c, new_c]) if len(filt_c) > 0 else new_c
         merged_m = filt_m + list(new_m)
+
+        # Enforce per-video diversity cap before FIFO capacity truncation
+        limit = normalize_per_video_limit(max_per_video)
+        if limit is not None:
+            per_video_idx = select_balanced_indices_per_video(merged_m, limit)
+            if len(per_video_idx) < len(merged_m):
+                merged_s = merged_s[per_video_idx]
+                merged_c = merged_c[per_video_idx]
+                merged_m = [merged_m[i] for i in per_video_idx]
 
         # Enforce FIFO capacity (retain the most recent `capacity` items)
         if len(merged_m) > capacity:

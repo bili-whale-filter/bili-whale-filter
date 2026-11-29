@@ -7,7 +7,12 @@ from typing import Any
 
 import numpy as np
 
-from src.detector.vector_pool import DynamicDualVectorPool
+from src.detector.vector_pool import (
+    DEFAULT_MAX_NEIGHBORS_PER_VIDEO,
+    DynamicDualVectorPool,
+    normalize_per_video_limit,
+    topk_mean_from_sim_matrix,
+)
 from src.preprocessing.cleaner import (
     compute_ai_rhetoric_score,
     compute_punctuation_norm_score,
@@ -220,10 +225,12 @@ class AblationEvaluator:
         pool: DynamicDualVectorPool,
         top_k: int = 5,
         alpha: float = 0.85,
+        max_neighbors_per_video: int | None = DEFAULT_MAX_NEIGHBORS_PER_VIDEO,
     ) -> None:
         self.pool = pool
         self.top_k = int(top_k)
         self.alpha = float(alpha)
+        self.max_neighbors_per_video = normalize_per_video_limit(max_neighbors_per_video)
         self.last_cv_predictions: list[CVPredictionItem] = []
 
     def run_ablation_suite(self, update_pool_calibration: bool = True) -> list[EvalMetrics]:
@@ -248,6 +255,8 @@ class AblationEvaluator:
 
         ws_pos, ws_neg = ws_all[:n_pos], ws_all[n_pos:]
         wc_pos, wc_neg = wc_all[:n_pos], wc_all[n_pos:]
+        pos_bvids = [str(m.get("bvid", "") or "").strip() for m in self.pool.pos_meta]
+        neg_bvids = [str(m.get("bvid", "") or "").strip() for m in self.pool.neg_meta]
 
         # 1. Baseline 1: Unmasked Content Embedding + Pos-Only k-NN
         b1_scores = self._compute_loo_knn_scores(
@@ -255,6 +264,7 @@ class AblationEvaluator:
             pos_pool_vecs=wc_pos,
             neg_pool_vecs=None,
             n_pos=n_pos,
+            pos_bvids=pos_bvids,
         )
 
         # 2. Ablation 2: [N] Structural Masked Embedding + Pos-Only k-NN
@@ -263,6 +273,7 @@ class AblationEvaluator:
             pos_pool_vecs=ws_pos,
             neg_pool_vecs=None,
             n_pos=n_pos,
+            pos_bvids=pos_bvids,
         )
 
         # 3. Ablation 3: [N] Structural Masked Embedding + Contrastive Dual-Pool k-NN
@@ -271,6 +282,8 @@ class AblationEvaluator:
             pos_pool_vecs=ws_pos,
             neg_pool_vecs=ws_neg,
             n_pos=n_pos,
+            pos_bvids=pos_bvids,
+            neg_bvids=neg_bvids,
         )
 
         # Dual-view Content Contrastive k-NN
@@ -279,6 +292,8 @@ class AblationEvaluator:
             pos_pool_vecs=wc_pos,
             neg_pool_vecs=wc_neg,
             n_pos=n_pos,
+            pos_bvids=pos_bvids,
+            neg_bvids=neg_bvids,
         )
 
         # 4. Full Model: Z-Score Standardized Dual-View Contrastive k-NN + Rhetoric & Video Coupling
@@ -339,6 +354,7 @@ class AblationEvaluator:
         if update_pool_calibration:
             self.pool.calibrated_params = {
                 "top_k": self.top_k,
+                "max_neighbors_per_video": self.max_neighbors_per_video,
                 "contrastive_alpha": self.alpha,
                 "threshold": full_metric.best_threshold,
                 "strict_threshold": strict_tau,
@@ -361,14 +377,20 @@ class AblationEvaluator:
         pos_pool_vecs: np.ndarray,
         neg_pool_vecs: np.ndarray | None,
         n_pos: int,
+        pos_bvids: list[str] | None = None,
+        neg_bvids: list[str] | None = None,
     ) -> np.ndarray:
         """Compute Leave-One-Out Top-K similarity (or contrastive margin) for every sample."""
         sim_pos_mat = query_vecs @ pos_pool_vecs.T
         np.fill_diagonal(sim_pos_mat[:n_pos, :n_pos], -2.0)
 
         k_pos = min(self.top_k, max(1, n_pos - 1))
-        part_pos = np.partition(sim_pos_mat, n_pos - k_pos, axis=1)[:, -k_pos:]
-        mean_pos = part_pos.mean(axis=1)
+        mean_pos, _ = topk_mean_from_sim_matrix(
+            sim_pos_mat,
+            k=k_pos,
+            pool_bvids=pos_bvids,
+            max_per_video=self.max_neighbors_per_video,
+        )
 
         if neg_pool_vecs is None:
             return mean_pos.astype(np.float32)
@@ -378,8 +400,12 @@ class AblationEvaluator:
         np.fill_diagonal(sim_neg_mat[n_pos : n_pos + n_neg, :n_neg], -2.0)
 
         k_neg = min(self.top_k, max(1, n_neg - 1))
-        part_neg = np.partition(sim_neg_mat, n_neg - k_neg, axis=1)[:, -k_neg:]
-        mean_neg = part_neg.mean(axis=1)
+        mean_neg, _ = topk_mean_from_sim_matrix(
+            sim_neg_mat,
+            k=k_neg,
+            pool_bvids=neg_bvids,
+            max_per_video=self.max_neighbors_per_video,
+        )
 
         return (mean_pos - self.alpha * mean_neg).astype(np.float32)
 

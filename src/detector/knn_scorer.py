@@ -7,7 +7,11 @@ from typing import Any
 
 import numpy as np
 
-from src.detector.vector_pool import DynamicDualVectorPool
+from src.detector.vector_pool import (
+    DynamicDualVectorPool,
+    resolve_max_neighbors_per_video,
+    topk_mean_from_sim_matrix,
+)
 from src.preprocessing.cleaner import (
     compute_ai_rhetoric_score,
     compute_punctuation_norm_score,
@@ -48,6 +52,7 @@ class ContrastiveKNNScorer:
 
         cal = pool.calibrated_params or {}
         self.top_k = int(cal.get("top_k", cfg.get("top_k", 5)))
+        self.max_neighbors_per_video = resolve_max_neighbors_per_video(cfg, cal)
         self.alpha = float(
             cal.get("contrastive_alpha", cfg.get("contrastive_alpha", 0.85))
         )
@@ -86,6 +91,12 @@ class ContrastiveKNNScorer:
             for i, m in enumerate(pool.neg_meta)
             if m.get("rpid") is not None
         }
+        self.pos_bvids: list[str] = [
+            str(m.get("bvid", "") or "").strip() for m in pool.pos_meta
+        ]
+        self.neg_bvids: list[str] = [
+            str(m.get("bvid", "") or "").strip() for m in pool.neg_meta
+        ]
 
     def _z(self, name: str, val: float) -> float:
         stat = self.feature_stats.get(name)
@@ -116,6 +127,8 @@ class ContrastiveKNNScorer:
             exclude_rpid=rpid if exclude_self_rpid else None,
             return_neighbors=True,
             rpid_to_idx=self.pos_rpid_to_idx,
+            pool_bvids=self.pos_bvids,
+            max_per_video=self.max_neighbors_per_video,
         )
         sim_neg, _ = self._topk_similarity(
             query_vec=ws_q,
@@ -125,6 +138,8 @@ class ContrastiveKNNScorer:
             exclude_rpid=rpid if exclude_self_rpid else None,
             return_neighbors=False,
             rpid_to_idx=self.neg_rpid_to_idx,
+            pool_bvids=self.neg_bvids,
+            max_per_video=self.max_neighbors_per_video,
         )
         delta_struct = sim_pos - self.alpha * sim_neg
 
@@ -138,6 +153,8 @@ class ContrastiveKNNScorer:
                 exclude_rpid=rpid if exclude_self_rpid else None,
                 return_neighbors=False,
                 rpid_to_idx=self.pos_rpid_to_idx,
+                pool_bvids=self.pos_bvids,
+                max_per_video=self.max_neighbors_per_video,
             )
             c_neg, _ = self._topk_similarity(
                 query_vec=wc_q,
@@ -147,6 +164,8 @@ class ContrastiveKNNScorer:
                 exclude_rpid=rpid if exclude_self_rpid else None,
                 return_neighbors=False,
                 rpid_to_idx=self.neg_rpid_to_idx,
+                pool_bvids=self.neg_bvids,
+                max_per_video=self.max_neighbors_per_video,
             )
             delta_content = c_pos - self.alpha * c_neg
         else:
@@ -240,6 +259,8 @@ class ContrastiveKNNScorer:
             rpids=rpids if exclude_self_rpid else None,
             rpid_to_idx=self.pos_rpid_to_idx,
             return_neighbors=return_neighbors,
+            pool_bvids=self.pos_bvids,
+            max_per_video=self.max_neighbors_per_video,
         )
         sim_neg_arr, _ = self._batch_topk_similarity(
             query_vecs=ws_q,
@@ -249,6 +270,8 @@ class ContrastiveKNNScorer:
             rpids=rpids if exclude_self_rpid else None,
             rpid_to_idx=self.neg_rpid_to_idx,
             return_neighbors=False,
+            pool_bvids=self.neg_bvids,
+            max_per_video=self.max_neighbors_per_video,
         )
         delta_struct_arr = sim_pos_arr - self.alpha * sim_neg_arr
 
@@ -262,6 +285,8 @@ class ContrastiveKNNScorer:
                 rpids=rpids if exclude_self_rpid else None,
                 rpid_to_idx=self.pos_rpid_to_idx,
                 return_neighbors=False,
+                pool_bvids=self.pos_bvids,
+                max_per_video=self.max_neighbors_per_video,
             )
             c_neg_arr, _ = self._batch_topk_similarity(
                 query_vecs=wc_q,
@@ -271,6 +296,8 @@ class ContrastiveKNNScorer:
                 rpids=rpids if exclude_self_rpid else None,
                 rpid_to_idx=self.neg_rpid_to_idx,
                 return_neighbors=False,
+                pool_bvids=self.neg_bvids,
+                max_per_video=self.max_neighbors_per_video,
             )
             delta_content_arr = c_pos_arr - self.alpha * c_neg_arr
         else:
@@ -351,6 +378,8 @@ class ContrastiveKNNScorer:
         rpids: list[int] | None = None,
         rpid_to_idx: dict[int, int] | None = None,
         return_neighbors: bool = False,
+        pool_bvids: list[str] | None = None,
+        max_per_video: int | None = None,
     ) -> tuple[np.ndarray, list[list[dict[str, Any]]]]:
         n_q = len(query_vecs)
         n_p = len(pool_vecs)
@@ -358,46 +387,54 @@ class ContrastiveKNNScorer:
             return np.zeros(n_q, dtype=np.float32), [[] for _ in range(n_q)]
 
         sims_mat = query_vecs @ pool_vecs.T  # (n_q, n_p)
-        if rpids is not None and rpid_to_idx:
-            for row_idx, rpid in enumerate(rpids):
-                col_idx = rpid_to_idx.get(rpid)
-                if col_idx is not None:
-                    sims_mat[row_idx, col_idx] = -2.0
+        if rpids is not None:
+            idx_map = rpid_to_idx
+            if idx_map is None and len(pool_meta) == n_p:
+                idx_map = {
+                    int(m["rpid"]): i
+                    for i, m in enumerate(pool_meta)
+                    if m.get("rpid") is not None
+                }
+            if idx_map:
+                for row_idx, rpid in enumerate(rpids):
+                    col_idx = idx_map.get(rpid)
+                    if col_idx is not None:
+                        sims_mat[row_idx, col_idx] = -2.0
 
-        eff_k = min(k, max(1, n_p - (1 if rpids is not None else 0)))
-        if eff_k >= n_p:
-            top_vals = np.where(sims_mat > -1.5, sims_mat, np.nan)
-            mean_sims = np.nanmean(top_vals, axis=1).astype(np.float32)
-            mean_sims = np.nan_to_num(mean_sims, nan=0.0)
-        else:
-            part = np.partition(sims_mat, n_p - eff_k, axis=1)[:, -eff_k:]
-            mean_sims = part.mean(axis=1).astype(np.float32)
+        bvids = pool_bvids
+        if bvids is None and max_per_video is not None and len(pool_meta) == n_p:
+            bvids = [str(m.get("bvid", "") or "").strip() for m in pool_meta]
+
+        want_top = min(3, max(1, int(k))) if (return_neighbors and len(pool_meta) == n_p) else 0
+        mean_sims, top_indices = topk_mean_from_sim_matrix(
+            sims_mat,
+            k=k,
+            pool_bvids=bvids,
+            max_per_video=max_per_video,
+            return_top_indices=want_top,
+        )
 
         neighbors_all: list[list[dict[str, Any]]] = []
-        if return_neighbors and len(pool_meta) == n_p:
-            top3 = min(3, eff_k)
-            for row_idx in range(n_q):
-                row_sims = sims_mat[row_idx]
-                top_idx = np.argsort(row_sims)[::-1][:top3]
+        if want_top > 0:
+            for row_idx, cols in enumerate(top_indices):
                 row_neighbors = []
-                for idx in top_idx:
-                    if row_sims[idx] <= -1.5:
-                        continue
-                    m = pool_meta[int(idx)]
+                for col_idx in cols:
+                    m = pool_meta[col_idx]
                     row_neighbors.append(
                         {
                             "rpid": m.get("rpid"),
                             "bvid": m.get("bvid"),
                             "uname": m.get("uname"),
                             "masked_content": m.get("masked_content", ""),
-                            "sim": round(float(row_sims[int(idx)]), 4),
+                            "sim": round(float(sims_mat[row_idx, col_idx]), 4),
                         }
                     )
                 neighbors_all.append(row_neighbors)
         return mean_sims, neighbors_all
 
-    @staticmethod
+    @classmethod
     def _topk_similarity(
+        cls,
         query_vec: np.ndarray,
         pool_vecs: np.ndarray,
         pool_meta: list[dict[str, Any]],
@@ -405,44 +442,21 @@ class ContrastiveKNNScorer:
         exclude_rpid: int | None = None,
         return_neighbors: bool = False,
         rpid_to_idx: dict[int, int] | None = None,
+        pool_bvids: list[str] | None = None,
+        max_per_video: int | None = None,
     ) -> tuple[float, list[dict[str, Any]]]:
         if len(pool_vecs) == 0:
             return 0.0, []
-
-        sims = pool_vecs @ query_vec
-        if exclude_rpid is not None:
-            if rpid_to_idx is not None:
-                idx = rpid_to_idx.get(exclude_rpid)
-                if idx is not None:
-                    sims[idx] = -2.0
-            elif len(pool_meta) == len(pool_vecs):
-                for idx, m in enumerate(pool_meta):
-                    if m.get("rpid") == exclude_rpid:
-                        sims[idx] = -2.0
-
-        valid_mask = sims > -1.5
-        if not np.any(valid_mask):
-            return 0.0, []
-
-        eff_k = min(k, int(np.sum(valid_mask)))
-        if not return_neighbors and eff_k < len(sims):
-            top_vals = np.partition(sims, len(sims) - eff_k)[-eff_k:]
-            return float(np.mean(top_vals)), []
-
-        top_indices = np.argsort(sims)[::-1][:eff_k]
-        mean_sim = float(np.mean(sims[top_indices]))
-
-        neighbors: list[dict[str, Any]] = []
-        if return_neighbors and len(pool_meta) == len(pool_vecs):
-            for idx in top_indices[:3]:
-                m = pool_meta[int(idx)]
-                neighbors.append(
-                    {
-                        "rpid": m.get("rpid"),
-                        "bvid": m.get("bvid"),
-                        "uname": m.get("uname"),
-                        "masked_content": m.get("masked_content", ""),
-                        "sim": round(float(sims[int(idx)]), 4),
-                    }
-                )
-        return mean_sim, neighbors
+        mean_arr, neighbors_all = cls._batch_topk_similarity(
+            query_vecs=query_vec[None, :],
+            pool_vecs=pool_vecs,
+            pool_meta=pool_meta,
+            k=k,
+            rpids=[exclude_rpid] if exclude_rpid is not None else None,
+            rpid_to_idx=rpid_to_idx,
+            return_neighbors=return_neighbors,
+            pool_bvids=pool_bvids,
+            max_per_video=max_per_video,
+        )
+        neighbors = neighbors_all[0] if (return_neighbors and neighbors_all) else []
+        return float(mean_arr[0]), neighbors

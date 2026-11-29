@@ -204,7 +204,7 @@ def get_pool(
     backend: str | None = None,
     dim: int | None = None,
 ) -> DynamicDualVectorPool:
-    from src.detector.vector_pool import DynamicDualVectorPool
+    from src.detector.vector_pool import DynamicDualVectorPool, resolve_per_video_limits
 
     b = backend or _resolve_backend(args, settings)
     emb_cfg = settings.get("embedding", {})
@@ -215,11 +215,18 @@ def get_pool(
             raw_dim = emb_cfg.get("teacher_dim") or emb_cfg.get("dim")
             dim = int(raw_dim) if raw_dim else None
     det_cfg = settings.get("detector", {})
+    max_pos_per_video, max_neg_per_video = resolve_per_video_limits(
+        det_cfg,
+        max_pos_override=getattr(args, "max_pos_per_video", None),
+        max_neg_override=getattr(args, "max_neg_per_video", None),
+    )
     return DynamicDualVectorPool(
         store_dir=_resolve_store_dir(args, settings, b),
         capacity=int(det_cfg.get("pool_capacity", 500)),
         dim=dim,
         drift_threshold=float(det_cfg.get("drift_threshold", 0.15)),
+        max_pos_per_video=max_pos_per_video,
+        max_neg_per_video=max_neg_per_video,
     )
 
 
@@ -325,6 +332,7 @@ def cmd_build_pool(args: argparse.Namespace) -> None:
     with timer.step("加载配置、数据库与向量缓存") as step_info:
         import numpy as np
 
+        from src.detector.vector_pool import select_balanced_comments_per_video
         from src.preprocessing.cleaner import TextCleaner
         from src.preprocessing.masker import StructuralMasker
 
@@ -339,7 +347,10 @@ def cmd_build_pool(args: argparse.Namespace) -> None:
             args.batch_size = batch_size_override
         encoder = _get_encoder(settings, args)
 
-        videos = db.get_all_videos(infected_only=False)
+        videos = sorted(
+            db.get_all_videos(infected_only=False),
+            key=lambda v: (v.crawled_at, v.bvid),
+        )
         if not videos:
             console.print(
                 "[bold red]数据库中尚无视频数据，请先运行 `crawl`。[/bold red]"
@@ -360,27 +371,34 @@ def cmd_build_pool(args: argparse.Namespace) -> None:
             "[bold yellow]已开启 --force：忽略本地缓存，重新清洗并编码全部样本。[/bold yellow]"
         )
 
-    # Evict cached vectors whose labels were changed or discarded during human review
-    valid_pos_rpids = {
-        c.rpid for c in all_comments if c.label == 1 and (not verified_only or c.reviewed == 1)
-    }
-    valid_neg_rpids = {
-        c.rpid for c in all_comments if c.label == 0 and (not verified_only or c.reviewed == 1)
-    }
-    ev_pos, ev_neg = pool.sync_with_valid_rpids(valid_pos_rpids, valid_neg_rpids)
-    if ev_pos or ev_neg:
-        console.print(
-            f"[yellow]已移除标签变更或已丢弃的旧向量：AI -{ev_pos} 条，人类 -{ev_neg} 条。[/yellow]"
-        )
-
     active_comments = [
         c
         for c in all_comments
         if not (verified_only and c.reviewed != 1 and c.label in (0, 1))
     ]
+    raw_pos_comments = [c for c in active_comments if c.label == 1]
+    raw_neg_comments = [c for c in active_comments if c.label == 0]
+    selected_pos_comments = select_balanced_comments_per_video(
+        raw_pos_comments, pool.max_pos_per_video
+    )
+    selected_neg_comments = select_balanced_comments_per_video(
+        raw_neg_comments, pool.max_neg_per_video
+    )
+
+    # Evict cached vectors whose labels changed, were discarded, or exceed per-video caps
+    valid_pos_rpids = {c.rpid for c in selected_pos_comments}
+    valid_neg_rpids = {c.rpid for c in selected_neg_comments}
+    ev_pos, ev_neg = pool.sync_with_valid_rpids(valid_pos_rpids, valid_neg_rpids)
+    if ev_pos or ev_neg:
+        console.print(
+            f"[yellow]已移除标签变更、丢弃或超限的旧向量：AI -{ev_pos} 条，人类 -{ev_neg} 条。[/yellow]"
+        )
+
     comments_by_bvid: dict[str, list[Any]] = {}
     for c in active_comments:
         comments_by_bvid.setdefault(c.bvid, []).append(c)
+    for v_list in comments_by_bvid.values():
+        v_list.sort(key=lambda c: (c.reviewed, c.like_count, c.ctime, c.rpid))
 
     active_videos = [v for v in videos if v.bvid in comments_by_bvid]
 
@@ -539,7 +557,9 @@ def cmd_build_pool(args: argparse.Namespace) -> None:
                 meta_item = {
                     "rpid": c.rpid,
                     "bvid": c.bvid,
+                    "mid": c.mid,
                     "uname": c.uname,
+                    "like_count": c.like_count,
                     "ctime": c.ctime,
                     "clean_content": c.clean_content,
                     "masked_content": c.masked_content,
@@ -548,11 +568,11 @@ def cmd_build_pool(args: argparse.Namespace) -> None:
                     "reviewed": c.reviewed,
                     "features": merged_feat,
                 }
-                if c.label == 1:
+                if c.label == 1 and c.rpid in valid_pos_rpids:
                     all_pos_struct.append(v_struct[idx])
                     all_pos_content.append(v_content[idx])
                     all_pos_meta.append(meta_item)
-                elif c.label == 0:
+                elif c.label == 0 and c.rpid in valid_neg_rpids:
                     all_neg_struct.append(v_struct[idx])
                     all_neg_content.append(v_content[idx])
                     all_neg_meta.append(meta_item)
@@ -578,7 +598,11 @@ def cmd_build_pool(args: argparse.Namespace) -> None:
             gray_c_arr = np.vstack(all_gray_content)
             pool.set_gray_cache(gray_s_arr, gray_c_arr, all_gray_meta)
 
-        step_info["detail"] = f"AI={len(all_pos_meta)}, 人类={len(all_neg_meta)}, 未标注={len(all_gray_meta)}"
+        step_info["detail"] = (
+            f"AI={len(all_pos_meta)}/{len(raw_pos_comments)}, "
+            f"人类={len(all_neg_meta)}/{len(raw_neg_comments)}, "
+            f"未标注={len(all_gray_meta)}"
+        )
 
     with timer.step("写入 SQLite 特征并保存向量池") as step_info:
         if force_rebuild or len(missing_comments) > 0 or len(need_mask) > 0 or v_encoded > 0:
@@ -589,8 +613,12 @@ def cmd_build_pool(args: argparse.Namespace) -> None:
         pool.save()
 
     drift_msg = drift_report.message if drift_report else "无新增 AI 样本"
+    pos_cap_str = f"≤{pool.max_pos_per_video}/视频" if pool.max_pos_per_video else "不限"
+    neg_cap_str = f"≤{pool.max_neg_per_video}/视频" if pool.max_neg_per_video else "不限"
     console.print(
         Panel.fit(
+            f"• 单视频限额筛选: AI [bold cyan]{len(all_pos_meta)}/{len(raw_pos_comments)}[/bold cyan] ({pos_cap_str}) | "
+            f"人类 [bold green]{len(all_neg_meta)}/{len(raw_neg_comments)}[/bold green] ({neg_cap_str})\n"
             f"• AI 样本池: [bold cyan]{pool.pos_size} / {pool.capacity}[/bold cyan]\n"
             f"• 人类样本池: [bold green]{pool.neg_size} / {pool.capacity}[/bold green]\n"
             f"• 未标注缓存: [bold yellow]{pool.gray_struct.shape[0]}[/bold yellow] 条\n"
@@ -629,10 +657,13 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     with timer.step("执行留一法交叉验证 (LOO-CV) 与参数校准") as step_info:
+        from src.detector.vector_pool import resolve_max_neighbors_per_video
+
         evaluator = AblationEvaluator(
             pool=pool,
             top_k=int(det_cfg.get("top_k", 5)),
             alpha=float(det_cfg.get("contrastive_alpha", 0.85)),
+            max_neighbors_per_video=resolve_max_neighbors_per_video(det_cfg),
         )
         metrics_list = evaluator.run_ablation_suite(update_pool_calibration=True)
         step_info["detail"] = f"F1={metrics_list[-1].f1:.4f}, AUC={metrics_list[-1].roc_auc:.4f}"
@@ -911,7 +942,7 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
         step_info["detail"] = f"写入 {len(score_updates)} 条得分，导出 3 份报告"
 
     best_m = metrics_list[-1]
-    strict_tau = float(calib.get("strict_threshold", best_m.best_threshold + 0.35))
+    strict_tau = float(calib.get("strict_threshold", best_m.best_threshold + 0.18))
     console.print(
         Panel.fit(
             f"[bold cyan]交叉验证结果 (LOO-CV)[/bold cyan]: "
@@ -922,7 +953,7 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
             f"ROC-AUC=[bold green]{best_m.roc_auc:.4f}[/bold green] | "
             f"FPR=[bold yellow]{best_m.fpr:.2%} ({best_m.fp}/{best_m.fp + best_m.tn})[/bold yellow]\n"
             f"[bold]判定阈值[/bold]: 标准阈值 τ=[bold]{best_m.best_threshold:.4f}[/bold] | "
-            f"严格阈值 τ_strict=[bold]{strict_tau:.4f}[/bold] (FPR <= 2.5%)\n\n"
+            f"离线 k-NN 严格阈值 τ_strict=[bold]{strict_tau:.4f}[/bold] (目标 FPR <= 2.5%)\n\n"
             f"[bold green]已导出报告文件[/bold green]：\n"
             f"  1. 评估报告 (Markdown): [bold underline]{md_path}[/bold underline]\n"
             f"  2. 交叉验证明细 (CSV): [bold underline]{cv_csv_path}[/bold underline]\n"
@@ -1372,12 +1403,19 @@ def cmd_profile(args: argparse.Namespace) -> None:
     def _bench_knn() -> tuple[None, str]:
         from src.detector.evaluator import AblationEvaluator
         from src.detector.knn_scorer import ContrastiveKNNScorer
+        from src.detector.vector_pool import resolve_max_neighbors_per_video
 
         if pool.pos_size < 2 or pool.neg_size < 2:
             return None, "向量池样本不足"
-        ev = AblationEvaluator(pool=pool)
+        det_cfg = settings.get("detector", {})
+        ev = AblationEvaluator(
+            pool=pool,
+            top_k=int(det_cfg.get("top_k", 5)),
+            alpha=float(det_cfg.get("contrastive_alpha", 0.85)),
+            max_neighbors_per_video=resolve_max_neighbors_per_video(det_cfg),
+        )
         ev.run_ablation_suite(update_pool_calibration=False)
-        scorer = ContrastiveKNNScorer(pool=pool, det_cfg=settings.get("detector", {}))
+        scorer = ContrastiveKNNScorer(pool=pool, det_cfg=det_cfg)
         n_g = len(pool.gray_struct)
         if n_g > 0:
             scorer.score_batch(
@@ -1587,6 +1625,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="覆盖配置中的 batch_size",
+    )
+    p_pool.add_argument(
+        "--max-pos-per-video",
+        type=int,
+        default=None,
+        help="覆盖配置中单个视频最多入库的正样本数（设为 0 表示不限制）",
+    )
+    p_pool.add_argument(
+        "--max-neg-per-video",
+        type=int,
+        default=None,
+        help="覆盖配置中单个视频最多入库的负样本数（设为 0 表示不限制）",
     )
     p_pool.set_defaults(func=cmd_build_pool)
 

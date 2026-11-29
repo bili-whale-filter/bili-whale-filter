@@ -217,7 +217,7 @@ def export_evaluation_markdown(
 
     weights = calibration.get("weights", {})
     threshold = float(calibration.get("threshold", 0.0))
-    strict_threshold = float(calibration.get("strict_threshold", threshold + 0.35))
+    strict_threshold = float(calibration.get("strict_threshold", threshold + 0.18))
 
     lines.extend(
         [
@@ -225,7 +225,7 @@ def export_evaluation_markdown(
             "### 校准参数与判定阈值",
             "",
             f"- **标准阈值 (`threshold`)**: `{threshold:.4f}`",
-            f"- **严格阈值 (`strict_threshold`, FPR <= 2.5%)**: `{strict_threshold:.4f}`",
+            f"- **离线 k-NN 严格阈值 (`strict_threshold`, 目标 FPR <= 2.5%)**: `{strict_threshold:.4f}`",
             "- **特征融合权重 (Z-Score 标准化)**:",
             f"  - 句式结构对比 (`w_style`): `{weights.get('w_style', 1.0):.2f}`",
             f"  - 原文语义对比 (`w_content`): `{weights.get('w_content', 0.45):.2f}`",
