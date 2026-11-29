@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from src.preprocessing.cleaner import TextCleaner
+from src.preprocessing.cleaner import TextCleaner, strip_third_person_topic_words
 
 
 @dataclass
@@ -20,8 +20,9 @@ class AnchorJudge:
     """Rule-based classifier for Channel A AI anchors and high-confidence human negatives."""
 
     def __init__(self, rules_cfg: dict[str, Any]) -> None:
-        pos_cfg = rules_cfg.get("anchor_positive_rules", {})
-        neg_cfg = rules_cfg.get("negative_human_rules", {})
+        self.rules_cfg = rules_cfg or {}
+        pos_cfg = self.rules_cfg.get("anchor_positive_rules", {})
+        neg_cfg = self.rules_cfg.get("negative_human_rules", {})
 
         self.pos_nick_patterns = [
             re.compile(p, re.IGNORECASE) for p in pos_cfg.get("nickname_regex", [])
@@ -49,10 +50,19 @@ class AnchorJudge:
             for p in pos_cfg.get(
                 "human_summon_exclude_regex",
                 [
-                    r"^\s*@[\w\u4e00-\u9fa5_\-]+\s*[,，:：]?\s*(总结|学习|看看|看一[下看]|来看看|优化|评价|锐评|分析|解释|回答|你也|宝，|你觉得|来看看这个|过来学习)"
+                    r"^\s*(?:回复\s*)?[@＠]\s*[\w\u4e00-\u9fa5_\-]+\s*[,，:：]?\s*(总结|学习|看看|看一[下看]|来看看|优化|评价|锐评|分析|解释|回答|你也|宝，|你觉得|来看看这个|过来学习)"
                 ],
             )
         ]
+
+        summon_fb = pos_cfg.get("human_summon_fallback") or {}
+        self.summon_fallback_keywords: list[str] = [
+            str(k) for k in summon_fb.get("mentioned_name_keywords", ["鱼", "鲸"]) if str(k)
+        ]
+        self.summon_fallback_exclude_re = re.compile(
+            summon_fb.get("self_expose_exclude_regex", r"(本鱼|本鲸|我是大肥鱼)"),
+            re.IGNORECASE,
+        )
 
         self.pos_min_chars = int(pos_cfg.get("min_clean_chars", 10))
         self.pos_max_chars = int(pos_cfg.get("max_clean_chars", 400))
@@ -69,7 +79,10 @@ class AnchorJudge:
             re.IGNORECASE,
         )
         self.neg_exclude_content_re = re.compile(
-            neg_cfg.get("exclude_content_regex", r"(本鱼|本鲸|大肥鱼|鲸鱼娘)"),
+            neg_cfg.get(
+                "exclude_content_regex",
+                r"(本鱼|本鲸|大肥鱼|鲸鱼娘|省流课代表|全文总结如下)",
+            ),
             re.IGNORECASE,
         )
 
@@ -89,12 +102,15 @@ class AnchorJudge:
         for pat in self.human_summon_patterns:
             if pat.search(raw_content):
                 return True
-        # Match non-bot accounts starting with @...鱼/鲸 unless the text self-identifies as a bot
-        m = re.match(r"^\s*@([\w\u4e00-\u9fa5_\-]+)[\s\u00a0,，:：]*(.*)$", raw_content)
-        if m:
+        # Match non-bot accounts starting with @/＠ (or "回复 @") + bot-name keyword unless self-identifying
+        m = re.match(
+            r"^\s*(?:回复\s*)?[@＠]\s*([\w\u4e00-\u9fa5_\-]+)[\s\u00a0,，:：]*(.*)$",
+            raw_content,
+        )
+        if m and self.summon_fallback_keywords:
             mentioned_name, rest = m.groups()
-            if ("鱼" in mentioned_name or "鲸" in mentioned_name) and not re.search(
-                r"(本鱼|本鲸|我是大肥鱼)", rest
+            if any(kw in mentioned_name for kw in self.summon_fallback_keywords) and not (
+                self.summon_fallback_exclude_re.search(rest)
             ):
                 return True
         return False
@@ -106,6 +122,7 @@ class AnchorJudge:
         clean_content: str,
         user_level: int = 0,
         like_count: int = 0,
+        video_title: str = "",
     ) -> AnchorMatchResult:
         """Classify a comment into AI anchor (1), human negative (0), or excluded/unlabeled (-1)."""
         # Return -1 so repetitive spam and bot @-mentions stay out of both reference pools
@@ -156,12 +173,15 @@ class AnchorJudge:
                         matched_rule=pat.pattern,
                     )
 
+        neg_raw_for_exclude = strip_third_person_topic_words(
+            raw_content, raw_content, video_title=video_title, rules_cfg=self.rules_cfg
+        )
         if (
             user_level >= self.neg_min_level
             and like_count >= self.neg_min_likes
             and self.neg_min_chars <= eff_chars <= self.neg_max_chars
             and not self.neg_exclude_nick_re.search(uname)
-            and not self.neg_exclude_content_re.search(raw_content)
+            and not self.neg_exclude_content_re.search(neg_raw_for_exclude)
         ):
             return AnchorMatchResult(
                 label=0,

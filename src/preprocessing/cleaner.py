@@ -3,9 +3,24 @@
 from __future__ import annotations
 
 import html
+import json
 import math
 import re
+from pathlib import Path
 from typing import Any
+
+
+def _safe_compile_regex(
+    pattern: str | None,
+    fallback: re.Pattern[str],
+    flags: int = 0,
+) -> re.Pattern[str]:
+    if not pattern or not isinstance(pattern, str):
+        return fallback
+    try:
+        return re.compile(pattern, flags)
+    except re.error:
+        return fallback
 
 
 class TextCleaner:
@@ -45,6 +60,16 @@ class TextCleaner:
     def __init__(self, rules_cfg: dict[str, Any] | None = None) -> None:
         cleaning_cfg = (rules_cfg or {}).get("anti_shortcut_cleaning", {})
         pronoun_cfg = cleaning_cfg.get("persona_pronouns_to_replace", {})
+
+        self.persona_paren_re = _safe_compile_regex(
+            cleaning_cfg.get("persona_paren_regex"), self.RE_PERSONA_PAREN
+        )
+        self.leading_salutation_re = _safe_compile_regex(
+            cleaning_cfg.get("leading_salutation_regex"), self.RE_LEADING_SALUTATION
+        )
+        self.trailing_particle_re = _safe_compile_regex(
+            cleaning_cfg.get("trailing_particle_regex"), self.RE_TRAILING_PARTICLE
+        )
 
         # Sort longer phrases first to avoid partial substring matches
         self.replace_with_wo: list[str] = sorted(
@@ -95,13 +120,13 @@ class TextCleaner:
         text = self.RE_EMOJI.sub("", text)
         text = self.RE_TIMESTAMP.sub("", text)
         text = self.RE_UNICODE_SYMBOLS.sub("", text)
-        text = self.RE_PERSONA_PAREN.sub("", text)
+        text = self.persona_paren_re.sub("", text)
 
         for phrase in self.remove_phrases:
             text = text.replace(phrase, "")
 
-        text = self.RE_LEADING_SALUTATION.sub("", text.strip())
-        text = self.RE_TRAILING_PARTICLE.sub("", text.strip())
+        text = self.leading_salutation_re.sub("", text.strip())
+        text = self.trailing_particle_re.sub("", text.strip())
 
         for pronoun in self.replace_with_wo:
             text = text.replace(pronoun, "我")
@@ -218,21 +243,67 @@ RE_SELF_EXPOSURE_PERSONA = re.compile(
 RE_VIDEO_TITLE_WHALE = re.compile(r"(大肥鱼|小肥鱼|鲸鱼娘|肥鱼|大模型|模型|AI)", re.IGNORECASE)
 RE_THIRD_PERSON_PLOT_WORDS = re.compile(r"(大肥鱼|小肥鱼|肥鱼|大白饭|白饭)")
 
+_DEFAULT_ANCHOR_RULES_PATH = Path(__file__).resolve().parents[2] / "config" / "anchor_rules.json"
+_RHETORIC_CACHE_MTIME: float | None = None
+_RHETORIC_CACHE_COMPILED: dict[str, re.Pattern[str]] | None = None
+
+
+def compile_rhetoric_rules(rules_cfg: dict[str, Any] | None = None) -> dict[str, re.Pattern[str]]:
+    """Compile rhetoric and topic-word patterns from `anchor_rules.json` with safe built-in fallbacks."""
+    rcfg = (rules_cfg or {}).get("rhetoric_scoring") or {}
+    return {
+        "ai_rhetoric": _safe_compile_regex(rcfg.get("ai_rhetoric_regex"), RE_AI_RHETORIC_PATTERNS),
+        "ai_tropes": _safe_compile_regex(rcfg.get("ai_tropes_regex"), RE_AI_TROPES),
+        "self_exposure": _safe_compile_regex(
+            rcfg.get("self_exposure_persona_regex"), RE_SELF_EXPOSURE_PERSONA
+        ),
+        "video_title_topic": _safe_compile_regex(
+            rcfg.get("video_title_topic_regex"), RE_VIDEO_TITLE_WHALE, flags=re.IGNORECASE
+        ),
+        "third_person_plot": _safe_compile_regex(
+            rcfg.get("third_person_plot_words_regex"), RE_THIRD_PERSON_PLOT_WORDS
+        ),
+    }
+
+
+def _get_rhetoric_patterns(rules_cfg: dict[str, Any] | None = None) -> dict[str, re.Pattern[str]]:
+    global _RHETORIC_CACHE_MTIME, _RHETORIC_CACHE_COMPILED
+    if rules_cfg is not None:
+        return compile_rhetoric_rules(rules_cfg)
+
+    try:
+        mtime = _DEFAULT_ANCHOR_RULES_PATH.stat().st_mtime
+    except OSError:
+        mtime = -1.0
+
+    if _RHETORIC_CACHE_COMPILED is None or _RHETORIC_CACHE_MTIME != mtime:
+        loaded: dict[str, Any] | None = None
+        if mtime >= 0:
+            try:
+                loaded = json.loads(_DEFAULT_ANCHOR_RULES_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                loaded = None
+        _RHETORIC_CACHE_COMPILED = compile_rhetoric_rules(loaded)
+        _RHETORIC_CACHE_MTIME = mtime
+    return _RHETORIC_CACHE_COMPILED
+
 
 def strip_third_person_topic_words(
     text: str,
     raw_text: str = "",
     video_title: str = "",
+    rules_cfg: dict[str, Any] | None = None,
 ) -> str:
     """Replace third-person persona words in topic discussions when not self-identifying."""
     if not text:
         return ""
-    if RE_SELF_EXPOSURE_PERSONA.search(raw_text or text):
+    pats = _get_rhetoric_patterns(rules_cfg)
+    if pats["self_exposure"].search(raw_text or text):
         return text
-    title_has_whale = bool(video_title and RE_VIDEO_TITLE_WHALE.search(video_title))
+    title_has_topic = bool(video_title and pats["video_title_topic"].search(video_title))
     starts_with_bracket = bool(re.match(r"^[（(【\[]", text.strip()))
-    if title_has_whale or not starts_with_bracket:
-        return RE_THIRD_PERSON_PLOT_WORDS.sub("某角色", text)
+    if title_has_topic or not starts_with_bracket:
+        return pats["third_person_plot"].sub("某角色", text)
     return text
 
 
@@ -240,10 +311,16 @@ def compute_ai_rhetoric_score(
     clean_text: str,
     raw_text: str = "",
     video_title: str = "",
+    rules_cfg: dict[str, Any] | None = None,
 ) -> float:
     """Compute a [0, 1] stylistic rhetoric score (`s_rhetoric`)."""
-    base_clean = strip_third_person_topic_words(clean_text or raw_text or "", raw_text, video_title)
-    base_raw = strip_third_person_topic_words(raw_text or "", raw_text, video_title)
+    pats = _get_rhetoric_patterns(rules_cfg)
+    base_clean = strip_third_person_topic_words(
+        clean_text or raw_text or "", raw_text, video_title, rules_cfg=rules_cfg
+    )
+    base_raw = strip_third_person_topic_words(
+        raw_text or "", raw_text, video_title, rules_cfg=rules_cfg
+    )
     text = TextCleaner.RE_TIMESTAMP.sub("", base_clean)
     if not text:
         return 0.0
@@ -255,9 +332,9 @@ def compute_ai_rhetoric_score(
         score += 0.35
     if "：" in text or ":" in text:
         score += 0.15
-    if RE_AI_RHETORIC_PATTERNS.search(text):
+    if pats["ai_rhetoric"].search(text):
         score += 0.30
-    if RE_AI_TROPES.search(text) or (base_raw and RE_AI_TROPES.search(base_raw)):
+    if pats["ai_tropes"].search(text) or (base_raw and pats["ai_tropes"].search(base_raw)):
         score += 0.40
 
     return round(min(1.0, score), 4)

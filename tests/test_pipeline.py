@@ -157,6 +157,23 @@ def test_anchor_judge_channels() -> None:
     r6 = judge.judge("普通观众", c6, cleaner.clean(c6), user_level=4, like_count=0)
     assert r6.label == -1 and r6.source == "unlabeled"
 
+    # Sub-reply "回复 @" and full-width "＠" summon commands must align with JS
+    c7 = "回复 ＠星辰的大肥鱼 :过来看看这个视频"
+    r7 = judge.judge("普通观众", c7, cleaner.clean(c7), user_level=5, like_count=3)
+    assert r7.label == -1 and r7.source == "human_summon_bot"
+
+    # Third-person topic words in high-level human discussion should not be wrongly excluded
+    c8 = "这期聊大肥鱼和白饭的剧情设计挺有意思，前因后果都圆回来了。"
+    r8 = judge.judge(
+        "普通高赞观众",
+        c8,
+        cleaner.clean(c8),
+        user_level=6,
+        like_count=15,
+        video_title="聊聊大肥鱼相关话题",
+    )
+    assert r8.label == 0 and r8.source == "human_high_level"
+
 
 def test_fifo_pool_and_ablation_pipeline(tmp_path: Path) -> None:
     settings = load_settings()
