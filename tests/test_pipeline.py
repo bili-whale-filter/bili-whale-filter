@@ -89,6 +89,40 @@ def test_anti_shortcut_cleaner_and_masker() -> None:
     raw_ratio = "胜率大概是40：60左右"
     assert "40：60" in cleaner.clean(raw_ratio)
 
+    # Multi-mention, CJK-adjacent, full-width, double-@@, and Unicode handle stripping
+    assert cleaner.clean("来看看这个视频@用户1 @用户2 @用户3") == "来看看这个视频"
+    assert cleaner.clean("@用户1 @用户2 @用户3") == ""
+    assert cleaner.clean("@用户1 @用户2 @用户3 哈哈") == "哈哈"
+    assert cleaner.clean("@用户1@用户2@用户3") == ""
+    assert cleaner.clean("看看@用户1@用户2 这个") == "看看这个"
+    assert cleaner.clean("看看@用户1@用户2，这个") == "看看这个"
+    assert cleaner.clean("这不@各大手机厂商 来看看[doge]") == "这不来看看"
+    assert cleaner.clean("这不@各大手机厂商来看看[doge]") == "这不"
+    assert cleaner.clean("ai@Demo西西") == "ai"
+    assert cleaner.clean("@@双符测试\xa0学完了") == "学完了"
+    assert cleaner.clean("＠用户1 ＠用户2 你好") == "你好"
+    assert cleaner.clean("@゚TestAscii @テスト太郎 @甲–乙–丙 @星·Demo 你好") == "你好"
+    assert cleaner.clean("回复 @测试用户2099 :您当初退出文坛我是持反对意见的") == "您当初退出文坛我是持反对意见的"
+    assert cleaner.clean("请回复@用户1 的问题") == "请回复的问题"
+    assert cleaner.clean("@张三[doge]觉得很棒") == "觉得很棒"
+    assert cleaner.clean("https://www.youtube.com/@handle 好看") == "好看"
+
+    # Leading spaced "@ user" mentions (including after "回复") must be stripped
+    assert cleaner.clean("@ Demo-User01 视频分享了插件配置与实操。") == "视频分享了插件配置与实操。"
+    assert cleaner.clean("回复 @ 合成用户02 :这条说得很对") == "这条说得很对"
+
+    # Emails, standalone @, and mid-sentence "@ + space" prose must be preserved
+    assert cleaner.clean("联系邮箱 foo@bar.com 或 @用户1") == "联系邮箱 foo@bar.com 或"
+    assert cleaner.clean("发完还要 @ 一个人") == "发完还要 @ 一个人"
+    assert cleaner.clean("只认 @、不要再说屏蔽@ 了") == "只认 @、不要再说屏蔽@ 了"
+    assert cleaner.clean("半夜被这条 @ 过来，两小时我还没看完") == "半夜被这条 @ 过来，两小时我还没看完"
+
+    # is_repetitive_spam must strip mentions & URLs first (aligned with JS)
+    short_mention_ts = "@alpha-TEST\xa001：07那段英文。"
+    assert cleaner.is_repetitive_spam(short_mention_ts, cleaner.clean(short_mention_ts)) is False
+    mention_plus_spam = "@用户1 @用户2 @用户3 哈哈哈 哈哈哈 哈哈哈 哈哈哈"
+    assert cleaner.is_repetitive_spam(mention_plus_spam, cleaner.clean(mention_plus_spam)) is True
+
 
 def test_anchor_judge_channels() -> None:
     rules = load_anchor_rules()
@@ -117,6 +151,11 @@ def test_anchor_judge_channels() -> None:
     c5 = "哈基米稳坐神坛 哈基米稳坐神坛 哈基米稳坐神坛 哈基米稳坐神坛 哈基米稳坐神坛"
     r5 = judge.judge("刷屏水军号", c5, cleaner.clean(c5), user_level=5, like_count=10)
     assert r5.label == -1 and r5.source == "repetitive_spam"
+
+    # Chained @mentions referencing a bot must be stripped before self-exposure checks
+    c6 = "来看看@路人甲 @星辰的大肥鱼 @另一个大肥鱼 你们怎么看这个视频"
+    r6 = judge.judge("普通观众", c6, cleaner.clean(c6), user_level=4, like_count=0)
+    assert r6.label == -1 and r6.source == "unlabeled"
 
 
 def test_fifo_pool_and_ablation_pipeline(tmp_path: Path) -> None:

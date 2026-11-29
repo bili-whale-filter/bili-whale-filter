@@ -11,7 +11,15 @@ from typing import Any
 class TextCleaner:
     """Normalize Bilibili comments, strip surface persona cues, and detect repetitive spam."""
 
-    RE_MENTION = re.compile(r"(?:^|\s)(?:回复\s*)?[@＠][\w\u4e00-\u9fa5_\-]+[\s\u00a0,，:：]*")
+    # Preserve email addresses; strip leading spaced "@ user" mentions, chained/adjacent @/＠ mentions,
+    # and optional sub-reply prefix ("回复 @user :") while keeping mid-sentence prose like "只认 @".
+    RE_MENTION = re.compile(
+        r"(?P<email>[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})"
+        r"|^\s*(?:回复\s*)?[@＠]+\s+(?=[\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]*\w)"
+        r"[\w\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]+[\s\u00a0,，:：]*"
+        r"|(?:(?:^|(?<=\s))回复\s*)?[@＠]+(?=[\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]*\w)"
+        r"[\w\u0300-\u036f\u3099-\u309c\-\u2013\u00b7\u30fb]+[\s\u00a0,，:：]*"
+    )
     # Exclude [N] so repeated calls preserve structural masks
     RE_EMOJI = re.compile(r"\[(?!(?:N)\])[^\[\]\n]{1,36}\]")
     RE_URL = re.compile(r"https?://\S+|www\.\S+|BV[0-9A-Za-z]{10}|av\d+", re.IGNORECASE)
@@ -67,14 +75,23 @@ class TextCleaner:
             reverse=True,
         )
 
+    @classmethod
+    def strip_mentions(cls, text: str) -> str:
+        """Strip @/＠ mentions (including chained/adjacent handles) while preserving email addresses."""
+        if not text:
+            return ""
+        return cls.RE_MENTION.sub(lambda m: m.group("email") or "", text)
+
     def clean(self, raw_text: str, collapse_repeats: bool = True) -> str:
         """Return normalized comment text with surface persona cues removed."""
         if not raw_text:
             return ""
 
         text = html.unescape(raw_text)
-        text = self.RE_MENTION.sub("", text)
+        # Strip URLs before mentions so paths like https://site/@handle stay intact,
+        # while stripping mentions before emojis so [emoji] acts as a handle boundary.
         text = self.RE_URL.sub("", text)
+        text = self.strip_mentions(text)
         text = self.RE_EMOJI.sub("", text)
         text = self.RE_TIMESTAMP.sub("", text)
         text = self.RE_UNICODE_SYMBOLS.sub("", text)
@@ -120,7 +137,9 @@ class TextCleaner:
         if not raw_text:
             return True
 
-        stripped = cls.RE_EMOJI.sub("", raw_text)
+        stripped = cls.RE_URL.sub("", raw_text)
+        stripped = cls.strip_mentions(stripped)
+        stripped = cls.RE_EMOJI.sub("", stripped)
         stripped = cls.RE_UNICODE_SYMBOLS.sub("", stripped)
         stripped = cls.RE_WHITESPACE.sub(" ", stripped).strip()
 

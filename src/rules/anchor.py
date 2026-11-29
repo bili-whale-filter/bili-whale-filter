@@ -19,8 +19,6 @@ class AnchorMatchResult:
 class AnchorJudge:
     """Rule-based classifier for Channel A AI anchors and high-confidence human negatives."""
 
-    RE_STRIP_MENTION = re.compile(r"(?:^|\s)(?:回复\s*)?[@＠][\w\u4e00-\u9fa5_\-]+[\s\u00a0,，:：]*")
-
     def __init__(self, rules_cfg: dict[str, Any]) -> None:
         pos_cfg = rules_cfg.get("anchor_positive_rules", {})
         neg_cfg = rules_cfg.get("negative_human_rules", {})
@@ -126,7 +124,7 @@ class AnchorJudge:
             )
 
         eff_chars = TextCleaner.count_effective_chars(clean_content)
-        raw_without_mentions = self.RE_STRIP_MENTION.sub("", raw_content).strip()
+        raw_without_mentions = TextCleaner.strip_mentions(raw_content).strip()
 
         if self.pos_min_chars <= eff_chars <= self.pos_max_chars:
             for pat in self.pos_nick_patterns:
