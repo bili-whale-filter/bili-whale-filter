@@ -1149,3 +1149,68 @@ console.log('LOCAL_WASM_OK', m);
     )
     proc = subprocess.run([node, str(wasm_check)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_hf_model_and_dataset_cards(tmp_path: Path) -> None:
+    """Verify bilingual HF Model Card & Dataset Card generation and corpus conditional listing."""
+    from scripts.build_userscript_bundle import _write_hf_dataset_card
+    from scripts.distill_model import write_hf_model_card
+
+    model_dir, _, _ = _build_synthetic_f16_model(tmp_path / "ritrieve-zh-v1-m2v", dim=32)
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "model2vec",
+                "tokenizer_name": "richinfoai/ritrieve_zh_v1",
+                "apply_pca": 32,
+                "sif_coefficient": 1e-4,
+                "hidden_dim": 32,
+                "pooling": "mean",
+                "embedding_dtype": "float16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    model_card = write_hf_model_card(model_dir, repo_id="bili-whale-filter/ritrieve-zh-v1-m2v")
+    mc_text = model_card.read_text(encoding="utf-8")
+    assert "base_model: richinfoai/ritrieve_zh_v1" in mc_text
+    assert "[`richinfoai/ritrieve_zh_v1`](https://huggingface.co/richinfoai/ritrieve_zh_v1)" in mc_text
+    assert 'StaticModel.from_pretrained("bili-whale-filter/ritrieve-zh-v1-m2v")' in mc_text
+    assert "模型简介" in mc_text and "模型规格" in mc_text
+
+    meta_stub = {
+        "schema_version": 1,
+        "version": "v0.2.0",
+        "generated_at": "2026-11-29T00:00:00+00:00",
+        "base_model_repo": "bili-whale-filter/ritrieve-zh-v1-m2v",
+        "dataset_repo": "bili-whale-filter/bili-whale-filter-data",
+        "architecture": "linear_copage_v1",
+        "edge_tier": "standard",
+        "dim": 256,
+        "n_pos": 100,
+        "n_neg": 200,
+        "n_videos": 10,
+        "verified_only": True,
+        "sample_weight_mode": "sqrt_inv",
+        "pass1_thresholds": {"tau_low": 0.35, "tau_opt": 0.65, "tau_strict": 0.87},
+        "thresholds": {"tau_low": 0.35, "tau_opt": 0.75, "tau_strict": 0.96},
+        "cv_metrics": {
+            "vocab_size": 1000,
+            "pr_auc": 0.97,
+            "pass1_oof": {"roc_auc": 0.96, "pr_auc": 0.96, "rec_fpr2": 0.81},
+            "pass2_oof_like": {"rec_fpr2": 0.83},
+            "pass2_oof_ctime": {"rec_fpr2": 0.84},
+        },
+    }
+
+    card_no_corpus = tmp_path / "README_no_corpus.md"
+    _write_hf_dataset_card(card_no_corpus, meta_stub, None, 100.0, None, corpus_rows=0)
+    nc_text = card_no_corpus.read_text(encoding="utf-8")
+    assert "corpus.jsonl" not in nc_text
+    assert "bili-whale-filter/ritrieve-zh-v1-m2v" in nc_text
+
+    card_with_corpus = tmp_path / "README_with_corpus.md"
+    _write_hf_dataset_card(card_with_corpus, meta_stub, None, 100.0, None, corpus_rows=300)
+    wc_text = card_with_corpus.read_text(encoding="utf-8")
+    assert "`corpus.jsonl`" in wc_text and "300" in wc_text
+    assert "隐私脱敏与使用边界声明" in wc_text

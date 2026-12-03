@@ -97,7 +97,7 @@ python -m src.cli import-userscript-feedback --input bili_whale_feedback_YYYY-MM
 - 重新蒸馏静态词向量模型并可选推送至 Hugging Face：
 
 ```bash
-python scripts/distill_ritrieve.py --device auto --output-dir data/models/ritrieve-zh-v1-m2v --push-hf your-org/ritrieve-zh-v1-m2v
+python scripts/distill_model.py --device auto --output-dir data/models/ritrieve-zh-v1-m2v --push-hf your-org/ritrieve-zh-v1-m2v
 ```
 
 ---

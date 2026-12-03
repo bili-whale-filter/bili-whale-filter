@@ -175,21 +175,40 @@ def _write_hf_dataset_card(
     compact_gz_kb: float | None,
     corpus_rows: int,
 ) -> None:
+    """Write a bilingual Hugging Face Dataset Card (`README.md`) for exported assets."""
     m = metadata["cv_metrics"]
     p1_m = m["pass1_oof"]
     th1 = metadata["pass1_thresholds"]
     th2 = metadata["thresholds"]
+    base_model_repo = str(metadata.get("base_model_repo") or "bili-whale-filter/ritrieve-zh-v1-m2v")
+    dataset_repo = str(metadata.get("dataset_repo") or "bili-whale-filter/bili-whale-filter-data")
+    project_url = "https://github.com/bili-whale-filter/bili-whale-filter"
+    base_model_url = f"https://huggingface.co/{base_model_repo}"
+    verified_scope = "Reviewed-only (`reviewed=1`)" if metadata.get("verified_only", True) else "All labeled (`reviewed=0/1`)"
+    verified_scope_zh = "仅人工复核锁定样本（`reviewed=1`）" if metadata.get("verified_only", True) else "包含未复核样本（`reviewed=0/1`）"
 
     files_lines = [
-        f"- `metadata.json`: Standard `schema_version: 1` classifier (`{metadata['edge_tier']}`, vocab={m['vocab_size']}, ~`{meta_gz_kb:.1f} KB` gzip) containing single-comment linear/n-gram weights and co-page clustering re-scoring weights. Contains **zero raw comment text, zero user IDs, zero video IDs, and zero usernames**.",
+        (
+            f"- `metadata.json`: Standard `schema_version: 1` classifier (`{metadata['edge_tier']}`, vocab={m['vocab_size']}, ~`{meta_gz_kb:.1f} KB` gzip) containing Stage-1 linear/char-ngram weights and Stage-2 co-page clustering re-scoring weights. Contains **zero raw comment text, zero user IDs, zero video IDs, and zero usernames**.\n"
+            f"  标准版 `schema_version: 1` 分类器权重（vocab={m['vocab_size']}，Gzip 约 `{meta_gz_kb:.1f} KB`），含单条初筛与同页聚合复判权重，**不含任何原始评论文本、用户 ID、视频 BV 号或用户名**。"
+        ),
     ]
     if compact_meta is not None and compact_gz_kb is not None:
         cm = compact_meta["cv_metrics"]
         files_lines.append(
-            f"- `metadata_compact_1k.json`: Compact 1K-vocab `schema_version: 1` classifier (`{compact_meta['edge_tier']}`, vocab={cm['vocab_size']}, ~`{compact_gz_kb:.1f} KB` gzip) for low-bandwidth use."
+            f"- `metadata_compact_1k.json`: Compact 1K-vocab `schema_version: 1` classifier (`{compact_meta['edge_tier']}`, vocab={cm['vocab_size']}, ~`{compact_gz_kb:.1f} KB` gzip) for low-bandwidth browser use.\n"
+            f"  轻量 1K 词表分类器（vocab={cm['vocab_size']}，Gzip 约 `{compact_gz_kb:.1f} KB`），适用于低带宽浏览器环境。"
         )
-    files_lines.append(
-        f"- `corpus.jsonl`: Desensitized text + scalar features (`clean_content`, `masked_content`, `label`, scalar features; `{corpus_rows}` rows, stripped of `rpid`, `bvid`, `mid`, `uname`, and `@mentions`)."
+    if corpus_rows > 0:
+        files_lines.append(
+            f"- `corpus.jsonl`: Desensitized text + scalar features (`clean_content`, `masked_content`, `label`, `s_rhetoric`, `s_punct`, `s_meta`, `has_meta`; `{corpus_rows}` rows, stripped of `rpid`, `bvid`, `mid`, `uname`, and `@mentions`).\n"
+            f"  脱敏语料与标量特征（共 `{corpus_rows}` 条；仅含清洗文本、`[N]` 骨架文本、标签及修辞/标点/元信息标量，已彻底去除 `rpid`、`bvid`、`mid`、`uname` 与 `@提及`）。"
+        )
+
+    privacy_corpus_note = (
+        " In `corpus.jsonl`, comment IDs (`rpid`), video IDs (`bvid`, `aid`), user IDs (`mid`), usernames (`uname`), and `@mentions` have been stripped."
+        if corpus_rows > 0
+        else ""
     )
 
     lines = [
@@ -200,25 +219,51 @@ def _write_hf_dataset_card(
         "task_categories:",
         "- text-classification",
         "pretty_name: Bilibili Whale Filter Calibration Assets & Corpus",
+        "tags:",
+        "- bilibili",
+        "- ai-generated-text-detection",
+        "- text-classification",
+        "- bili-whale-filter",
         "---",
         "",
         "# Bilibili Whale Filter Standard Assets (`bili-whale-filter-data`)",
         "",
-        "This dataset contains standard-format, privacy-scrubbed `schema_version: 1` classifier weights",
-        "and desensitized feature corpus for [`bili-whale-filter`](https://github.com/bili-whale-filter/bili-whale-filter).",
+        f"This dataset hosts pure-JSON (`schema_version: 1`) classifier calibration weights and a desensitized feature corpus for [`bili-whale-filter`]({project_url}), paired with the base static embedding model [`{base_model_repo}`]({base_model_url}).",
         "",
-        "## Files",
+        f"本数据集为 [`bili-whale-filter`]({project_url}) 提供纯 JSON（`schema_version: 1`）轻量化分类模型权重与脱敏研究语料，需与静态词向量底模 [`{base_model_repo}`]({base_model_url}) 配套使用。",
+        "",
+        "## Architecture / 检测架构",
+        "",
+        "- **Pass-1 (Single-Comment Classifier / 单条文本初筛)**: Combines dual-view static embeddings (`Model2Vec`), `[N]`/`[NUM]`-masked char n-gram TF-IDF weights, and rhetoric/punctuation/video-meta scalars.",
+        "- **Pass-2 (Co-Page Re-Scoring / 同页相似评论聚合复判)**: Re-scores long comments inside a local `K=30` page window (supporting both hot/like and latest/time sort orders) to catch paraphrased AI comment clusters while protecting high-like human originals.",
+        "",
+        "## Files / 文件清单",
         "",
         *files_lines,
         "",
-        "## Summary",
+        "## Summary & Offline CV Metrics / 构建摘要与交叉验证指标",
         "",
-        f"- Version: `{metadata['version']}` (`schema_version={metadata['schema_version']}`, architecture=`{metadata['architecture']}`)",
-        f"- Training Pool: `dim={metadata['dim']}`, `n_videos={metadata['n_videos']}`, `n_pos={metadata['n_pos']}`, `n_neg={metadata['n_neg']}` (`sample_weight_mode={metadata['sample_weight_mode']}`)",
-        f"- Stage-1 5-Fold Group OOF: `ROC-AUC={p1_m['roc_auc']:.4f}`, `PR-AUC={p1_m['pr_auc']:.4f}`, `Recall@FPR<=2%={p1_m['rec_fpr2']*100:.2f}%`",
-        f"- Co-Page Re-Score OOF: `PR-AUC={m['pr_auc']:.4f}`, `Recall@FPR<=2%` (`like={m['pass2_oof_like']['rec_fpr2']*100:.2f}%` / `ctime={m['pass2_oof_ctime']['rec_fpr2']*100:.2f}%`)",
-        f"- Stage-1 Thresholds: `tau_low={th1['tau_low']}`, `tau_opt={th1['tau_opt']}`, `tau_strict={th1['tau_strict']}`",
-        f"- Co-Page Thresholds: `tau_low={th2['tau_low']}`, `tau_opt={th2['tau_opt']}`, `tau_strict={th2['tau_strict']}`",
+        f"- **Version / 版本**: `{metadata['version']}` (`schema_version={metadata['schema_version']}`, architecture=`{metadata['architecture']}`, generated_at=`{metadata.get('generated_at', '')}`)",
+        f"- **Base Embedding Model / 配套词向量底模**: [`{base_model_repo}`]({base_model_url}) (`dim={metadata['dim']}`)",
+        f"- **Training Pool / 训练样本池**: `n_videos={metadata['n_videos']}`, `n_pos={metadata['n_pos']}`, `n_neg={metadata['n_neg']}` (`sample_weight_mode={metadata['sample_weight_mode']}`, {verified_scope} / {verified_scope_zh})",
+        f"- **Stage-1 5-Fold Group OOF**: `ROC-AUC={p1_m['roc_auc']:.4f}`, `PR-AUC={p1_m['pr_auc']:.4f}`, `Recall@FPR<=2%={p1_m['rec_fpr2']*100:.2f}%`",
+        f"- **Co-Page Re-Score OOF**: `PR-AUC={m['pr_auc']:.4f}`, `Recall@FPR<=2%` (`like={m['pass2_oof_like']['rec_fpr2']*100:.2f}%` / `ctime={m['pass2_oof_ctime']['rec_fpr2']*100:.2f}%`)",
+        f"- **Stage-1 Thresholds / 初筛阈值**: `tau_low={th1['tau_low']}`, `tau_opt={th1['tau_opt']}`, `tau_strict={th1['tau_strict']}`",
+        f"- **Co-Page Thresholds / 复判阈值**: `tau_low={th2['tau_low']}`, `tau_opt={th2['tau_opt']}`, `tau_strict={th2['tau_strict']}`",
+        "",
+        "## Usage & Reproduction / 使用与复现方式",
+        "",
+        f"- **Browser Userscript / 油猴脚本自动加载**: Install [`userscript/bili-whale-filter.user.js`]({project_url}/raw/main/userscript/bili-whale-filter.user.js); it automatically fetches `metadata.json` (Standard) or `metadata_compact_1k.json` (Compact 1K) from Hugging Face (`hf-mirror.com` / `huggingface.co`) and caches it in `IndexedDB`.",
+        "- **Local Build & Publish / 本地训练导出与推送**:",
+        "",
+        "```bash",
+        f"python -m src.cli export-assets --version {metadata['version']} --hf-repo {dataset_repo} --push-hf",
+        "```",
+        "",
+        "## Privacy, Desensitization & Intended Use / 隐私脱敏与使用边界声明",
+        "",
+        f"- **Privacy Scrubbing / 隐私保护**: All classifier files (`metadata.json`, `metadata_compact_1k.json`) contain only numerical weights and pruned character n-gram vocabularies.{privacy_corpus_note}",
+        "- **Intended Use / 适用边界**: Released under the **MIT License** strictly for academic research, model reproducibility, and client-side filtering of automated AI summary comments. Do not use this dataset to target, harass, or identify individual users.",
     ]
     card_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
