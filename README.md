@@ -8,7 +8,7 @@
 
 脚本会自动下载并缓存规则、分词模块、词向量权重和分类模型（数据源为 GitHub / `jsDelivr` 与 Hugging Face / `hf-mirror.com`）.
 
-1. 安装 [Tampermonkey](https://www.tampermonkey.net/)（或 Violentmonkey）后， [`点击安装脚本`](raw.githubusercontent.com/bili-whale-filter/bili-whale-filter/main/userscript/bili-whale-filter.user.js)。
+1. 安装 [Tampermonkey](https://www.tampermonkey.net/)（或 Violentmonkey）后， [点击安装脚本](https://raw.githubusercontent.com/bili-whale-filter/bili-whale-filter/main/userscript/bili-whale-filter.user.js)。
 2. 下载资源需要在油猴中提供权限，在弹窗请求时点击 **「允许」** 即可；若未弹窗，可在油猴设置中手动添加 `https://cdn.jsdelivr.net/gh/` 与 `https://hf-mirror.com/` 的访问权限。
 3. 打开任意 B 站视频或动态页，点击悬浮的 **「过滤设置」** 按钮：
    - 顶部展示详细信息。
