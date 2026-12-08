@@ -8,13 +8,14 @@
 
 脚本会自动下载并缓存规则、分词模块、词向量权重和分类模型（数据源为 GitHub / `jsDelivr` 与 Hugging Face / `hf-mirror.com`）.
 
-1. 安装 [Tampermonkey](https://www.tampermonkey.net/)（或 Violentmonkey）后，安装 [`userscript/bili-whale-filter.user.js`](userscript/bili-whale-filter.user.js)。
-2. 打开任意 B 站视频或动态页，点击悬浮的 **「过滤设置」** 按钮：
+1. 安装 [Tampermonkey](https://www.tampermonkey.net/)（或 Violentmonkey）后， [`点击安装脚本`](raw.githubusercontent.com/bili-whale-filter/bili-whale-filter/main/userscript/bili-whale-filter.user.js)。
+2. 下载资源需要在油猴中提供权限，在弹窗请求时点击 **「允许」** 即可；若未弹窗，可在油猴设置中手动添加 `https://cdn.jsdelivr.net/gh/` 与 `https://hf-mirror.com/` 的访问权限。
+3. 打开任意 B 站视频或动态页，点击悬浮的 **「过滤设置」** 按钮：
    - 顶部展示详细信息。
    - 在 **「判定阈值」** 中可拖动 **「可能 AI 阈值」** 与 **「大概率 AI 阈值」** 滑块，调节判定的严格程度。
    - 可切换 **「显示方式」**（分级处理 / 仅打标 / 全部折叠）、**「模型档位」**（标准版 / 轻量版）以及 **「同页相似评论聚合复判」** 开关。
    - 在 **「数据与标注」** 中可检查更新或导出标注；展开 **「数据源配置、本地导入与组件状态」** 可自定义源、导入本地文件或清除缓存。
-3. 开启 **「调试模式」** 后，可查看每条评论的得分明细，并使用 **「标为 AI / 标为真人」** 按钮手动纠错，可通过 **「导出 JSON / 导出 CSV」** 导出标注结果。
+4. 开启 **「调试模式」** 后，可查看每条评论的得分明细，并使用 **「标为 AI / 标为真人」** 按钮手动纠错，可通过 **「导出 JSON / 导出 CSV」** 导出标注结果。
 
 ---
 
